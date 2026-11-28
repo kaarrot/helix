@@ -217,3 +217,82 @@ async fn auto_reload_warns_about_a_change_made_while_idle() -> anyhow::Result<()
 
     close_app(&mut app).await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_reload_reloads_when_replaced_with_older_mtime() -> anyhow::Result<()> {
+    let mut file = temp_file_with_contents("before\n")?;
+    let mut app = AppBuilder::new()
+        .with_config(config_with_auto_reload(true))
+        .with_file(file.path(), None)
+        .build()?;
+
+    overwrite_file(&mut file, "restored backup\n")?;
+    let older = std::time::SystemTime::now() - Duration::from_secs(3600);
+    file.as_file().set_modified(older)?;
+
+    app.handle_idle_timeout().await;
+
+    assert_eq!("restored backup\n", current_text(&app));
+    assert!(!app.editor.is_err(), "error: {:?}", app.editor.get_status());
+
+    close_app(&mut app).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_reload_warns_and_save_blocks_when_file_deleted_on_disk() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let path = temp_dir.path().join("ephemeral.txt");
+    std::fs::write(&path, "original\n")?;
+
+    let mut app = AppBuilder::new()
+        .with_config(config_with_auto_reload(true))
+        .with_file(&path, None)
+        .build()?;
+
+    std::fs::remove_file(&path)?;
+    app.handle_idle_timeout().await;
+
+    let (status, severity) = app.editor.get_status().expect("expected deletion warning");
+    assert_eq!(&Severity::Warning, severity);
+    assert!(status.contains("deleted"), "unexpected warning: {status}");
+
+    // Plain save without force must refuse to silently recreate the deleted file.
+    let save_future = {
+        let (_, doc) = current!(app.editor);
+        doc.save(None::<std::path::PathBuf>, false)?
+    };
+    let err = save_future.await.unwrap_err();
+    assert!(
+        err.to_string().contains("deleted"),
+        "expected deletion save guard error, got: {err}"
+    );
+    assert!(!path.exists(), "plain save should not recreate deleted file");
+
+    close_app(&mut app).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_save_refuses_older_mtime_external_restore() -> anyhow::Result<()> {
+    let mut file = temp_file_with_contents("before\n")?;
+    let mut app = AppBuilder::new()
+        .with_config(config_with_auto_reload(false))
+        .with_file(file.path(), None)
+        .build()?;
+
+    overwrite_file(&mut file, "backup\n")?;
+    let older = std::time::SystemTime::now() - Duration::from_secs(3600);
+    file.as_file().set_modified(older)?;
+
+    let save_future = {
+        let (_, doc) = current!(app.editor);
+        doc.save(None::<std::path::PathBuf>, false)?
+    };
+    let err = save_future.await.unwrap_err();
+    assert!(
+        err.to_string().contains("modified by an external process"),
+        "expected external modification error, got: {err}"
+    );
+    assert_eq!("backup\n", std::fs::read_to_string(file.path())?);
+
+    close_app(&mut app).await
+}

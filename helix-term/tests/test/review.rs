@@ -5213,4 +5213,44 @@ mod navigation {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_as_detaches_review_anchors_from_original_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let orig = dir.path().join("orig.txt");
+        let copy = dir.path().join("copy.txt");
+        std::fs::write(&orig, "line1\nline2\nline3\n")?;
+
+        let mut app = AppBuilder::new().with_file(&orig, None).build()?;
+        let mut harness = AppTestHarness::new();
+
+        // Create a draft comment on line 2 of orig.txt (0-based line 1).
+        assert!(harness.send_keys(&mut app, "j<space>mRcNote on line 2<C-s>").await?);
+        let id = app.editor.diff.reviews.iter().next().unwrap().id;
+        assert_eq!(app.editor.diff.reviews.get(id).unwrap().line, 1);
+
+        // Save As to copy.txt; anchors tied to orig.txt must be detached.
+        assert!(
+            harness
+                .send_keys(&mut app, &format!(":w {}<ret>", copy.display()))
+                .await?
+        );
+        let view = app.editor.tree.get(app.editor.tree.focus);
+        let doc = app.editor.document(view.doc).unwrap();
+        assert!(
+            doc.review_anchors.is_empty(),
+            "Save As should detach review anchors belonging to the previous path"
+        );
+
+        // Insert lines at the top of copy.txt and save; orig.txt's thread line must stay 1.
+        assert!(harness.send_keys(&mut app, "ggOnew1<ret>new2<esc>:w<ret>").await?);
+        app.editor.save_reviews();
+        assert_eq!(
+            app.editor.diff.reviews.get(id).unwrap().line,
+            1,
+            "edits after Save As must not shift the original file's review thread"
+        );
+
+        harness.close(&mut app).await?;
+        Ok(())
+    }
 }

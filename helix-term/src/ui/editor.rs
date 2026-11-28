@@ -1618,9 +1618,13 @@ fn auto_reload_current_buffer(editor: &mut Editor) -> bool {
         return false;
     }
 
-    match doc!(editor).has_newer_file_on_disk() {
-        Ok(true) => {}
-        Ok(false) => return false,
+    match doc!(editor).external_file_change() {
+        Ok(helix_view::document::ExternalFileChange::Modified) => {}
+        Ok(helix_view::document::ExternalFileChange::Deleted) => {
+            editor.set_warning("File was deleted on disk. Use :w! to recreate it.");
+            return true;
+        }
+        Ok(helix_view::document::ExternalFileChange::Unchanged) => return false,
         Err(err) => {
             editor.set_error(format!("failed to check file for auto-reload: {err}"));
             return true;
@@ -1634,7 +1638,12 @@ fn auto_reload_current_buffer(editor: &mut Editor) -> bool {
         return true;
     }
 
+    // Move review threads to the currently checked-out branch before the text
+    // changes, while anchors still match the previous branch's lines.
+    editor.follow_review_branch();
+
     let scrolloff = editor.config().scrolloff;
+    let doc_id = doc!(editor).id();
     let reload_result = {
         let (view, doc) = current!(editor);
         doc.reload(view, &editor.diff_providers).map(|()| {
@@ -1649,9 +1658,13 @@ fn auto_reload_current_buffer(editor: &mut Editor) -> bool {
                 .language_servers
                 .file_event_handler
                 .file_changed(path);
+            editor.seed_review_anchors(doc_id);
             true
         }
-        Ok(None) => true,
+        Ok(None) => {
+            editor.seed_review_anchors(doc_id);
+            true
+        }
         Err(err) => {
             editor.set_error(format!("auto-reload failed: {err}"));
             true

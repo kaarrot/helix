@@ -2630,6 +2630,7 @@ fn global_search(cx: &mut Context) {
 
         let documents: Vec<_> = editor
             .documents()
+            .filter(|doc| doc.git_revision.is_none())
             .map(|doc| (doc.path().cloned(), doc.text().to_owned()))
             .collect();
 
@@ -3174,7 +3175,7 @@ fn file_picker(cx: &mut Context) {
 
 fn file_picker_in_current_buffer_directory(cx: &mut Context) {
     let doc_dir = doc!(cx.editor)
-        .path()
+        .workspace_path()
         .and_then(|path| path.parent().map(|path| path.to_path_buf()));
 
     let path = match doc_dir {
@@ -3214,7 +3215,7 @@ fn file_explorer(cx: &mut Context) {
 
 fn file_explorer_in_current_buffer_directory(cx: &mut Context) {
     let doc_dir = doc!(cx.editor)
-        .path()
+        .workspace_path()
         .and_then(|path| path.parent().map(|path| path.to_path_buf()));
 
     let path = match doc_dir {

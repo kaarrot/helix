@@ -2038,6 +2038,20 @@ impl Document {
         Ok(doc)
     }
 
+    /// The workspace file path this document represents.
+    ///
+    /// Git revision snapshots materialize their contents to a temporary cache
+    /// file on `self.path` (so LSP can open them without colliding with the
+    /// working-tree URI) while keeping the real path on `self.git_revision`.
+    /// Commands that scope file pickers or searches to the current buffer
+    /// should use this path instead of `path()`.
+    pub fn workspace_path(&self) -> Option<&PathBuf> {
+        self.git_revision
+            .as_ref()
+            .map(|rev| &rev.path)
+            .or(self.path.as_ref())
+    }
+
     /// Which review threads belong on this document: the file it shows and
     /// the revision it shows it at.
     ///
@@ -2828,4 +2842,28 @@ mod test {
     decode!(jis0212_decode, "jis0212", "EUC-JP");
     decode!(shift_jis_decode, "shift_jis");
     encode!(shift_jis_encode, "shift_jis");
+
+    #[test]
+    fn workspace_path_uses_real_path_for_git_revision() {
+        let config: Arc<dyn DynAccess<Config>> = Arc::new(ArcSwap::from_pointee(Config::default()));
+        let syn_loader = Arc::new(ArcSwap::from_pointee(syntax::Loader::default()));
+        let real_path = PathBuf::from("/tmp/helix-test-repo/src/app.rs");
+
+        let rev_doc = Document::from_git_revision(
+            b"fn main() {}\n".to_vec(),
+            &real_path,
+            "HEAD",
+            Some("deadbeef".to_string()),
+            Arc::clone(&config),
+            Arc::clone(&syn_loader),
+        )
+        .expect("git revision document should load");
+
+        assert_eq!(rev_doc.workspace_path(), Some(&real_path));
+        assert_ne!(rev_doc.path(), Some(&real_path));
+
+        let mut normal_doc = Document::from(Rope::from("hello\n"), None, config, syn_loader);
+        normal_doc.set_path(Some(&real_path));
+        assert_eq!(normal_doc.workspace_path(), normal_doc.path());
+    }
 }

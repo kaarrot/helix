@@ -64,6 +64,12 @@ pub trait Decoration {
         Position::new(0, 0)
     }
 
+    /// Render leading virtual lines reserved before document line 0.
+    /// Returns the number of rows consumed.
+    fn render_leading_virt_lines(&mut self, _renderer: &mut TextRenderer, _row_offset: u16) -> usize {
+        0
+    }
+
     fn reset_pos(&mut self, _pos: usize) -> usize {
         usize::MAX
     }
@@ -128,6 +134,14 @@ impl<'a> DecorationManager<'a> {
     pub fn decorate_line(&mut self, renderer: &mut TextRenderer, pos: LinePos) {
         for (decoration, _) in &mut self.decorations {
             decoration.decorate_line(renderer, pos);
+        }
+    }
+
+    pub fn render_leading_virtual_lines(&mut self, renderer: &mut TextRenderer) {
+        let mut row_offset = 0u16;
+        for (decoration, _) in &mut self.decorations {
+            row_offset = row_offset
+                .saturating_add(decoration.render_leading_virt_lines(renderer, row_offset) as u16);
         }
     }
 

@@ -13,21 +13,31 @@ use std::{
 
 pub type AlignmentPadding = Rc<RefCell<Vec<(usize, usize)>>>;
 
+#[derive(Clone, Default)]
+pub struct AlignmentHandles {
+    pub padding: AlignmentPadding,
+    pub leading: Rc<Cell<usize>>,
+}
+
 /// LineAnnotation that inserts virtual empty rows on the "short" side of a
 /// side-by-side diff so the two panes stay visually aligned hunk-by-hunk.
 pub struct DiffAlignment {
     diff_handle: DiffHandle,
+    text: Rope,
     last_emitted_doc_line: Cell<Option<usize>>,
     padding_rows_by_doc_line: AlignmentPadding,
-    wrapping: Option<(Rope, TextFormat, TextFormat, usize)>,
+    leading_rows: Rc<Cell<usize>>,
+    wrapping: Option<(TextFormat, TextFormat, usize)>,
 }
 
 impl DiffAlignment {
-    pub fn new(diff_handle: DiffHandle) -> Self {
+    pub fn new(diff_handle: DiffHandle, text: Rope) -> Self {
         Self {
             diff_handle,
+            text,
             last_emitted_doc_line: Cell::new(None),
             padding_rows_by_doc_line: Rc::default(),
+            leading_rows: Rc::default(),
             wrapping: None,
         }
     }
@@ -36,15 +46,21 @@ impl DiffAlignment {
         self.padding_rows_by_doc_line.clone()
     }
 
+    pub fn handles(&self) -> AlignmentHandles {
+        AlignmentHandles {
+            padding: self.padding_rows_by_doc_line.clone(),
+            leading: self.leading_rows.clone(),
+        }
+    }
+
     pub fn with_wrapping(
         mut self,
-        text: Rope,
         format: TextFormat,
         peer_format: TextFormat,
         height: usize,
     ) -> Self {
         if format.soft_wrap || peer_format.soft_wrap {
-            self.wrapping = Some((text, format, peer_format, height));
+            self.wrapping = Some((format, peer_format, height));
         }
         self
     }
@@ -55,8 +71,11 @@ impl LineAnnotation for DiffAlignment {
         self.last_emitted_doc_line.set(None);
         let diff = self.diff_handle.load();
         let mut padding = BTreeMap::<usize, usize>::new();
+        let mut leading = 0usize;
+        let has_content = self.text.len_chars() > 0;
 
-        if let Some((text, format, peer_format, height)) = &self.wrapping {
+        if let Some((format, peer_format, height)) = &self.wrapping {
+            let text = &self.text;
             // Only measure lines that can appear in this viewport. Counting
             // the whole file on every render makes wrapped large diffs slow.
             let first = text
@@ -96,13 +115,25 @@ impl LineAnnotation for DiffAlignment {
             for index in 0..diff.len() {
                 let hunk = diff.nth_hunk(index);
                 let missing = hunk.before.start as usize + hunk.after.len() as usize;
-                let emit_after = (hunk.after.end as usize).saturating_sub(1);
-                if missing < hunk.before.end as usize && (first..end).contains(&emit_after) {
-                    *padding.entry(emit_after).or_default() += (missing..hunk.before.end as usize)
-                        .map(|line| line_height(peer, line, peer_format))
-                        .sum::<usize>();
+                if missing < hunk.before.end as usize {
+                    if hunk.after.end == 0 && has_content {
+                        if first == 0 {
+                            leading += (missing..hunk.before.end as usize)
+                                .map(|line| line_height(peer, line, peer_format))
+                                .sum::<usize>();
+                        }
+                    } else {
+                        let emit_after = (hunk.after.end as usize).saturating_sub(1);
+                        if (first..end).contains(&emit_after) {
+                            *padding.entry(emit_after).or_default() +=
+                                (missing..hunk.before.end as usize)
+                                    .map(|line| line_height(peer, line, peer_format))
+                                    .sum::<usize>();
+                        }
+                    }
                 }
             }
+            self.leading_rows.set(leading);
             *self.padding_rows_by_doc_line.borrow_mut() = padding.into_iter().collect();
             return usize::MAX;
         }
@@ -115,21 +146,43 @@ impl LineAnnotation for DiffAlignment {
                 continue;
             }
             let deficit = before_len - after_len;
-            let start = hunk.after.start as usize;
-            let emit_after = start.saturating_sub(1);
-            *padding.entry(emit_after).or_insert(0) += deficit;
+            if hunk.after.end == 0 && has_content {
+                leading += deficit;
+            } else {
+                let emit_after = (hunk.after.end as usize).saturating_sub(1);
+                *padding.entry(emit_after).or_insert(0) += deficit;
+            }
         }
 
+        self.leading_rows.set(leading);
         *self.padding_rows_by_doc_line.borrow_mut() = padding.into_iter().collect();
         usize::MAX
     }
 
+    fn leading_virtual_lines(&mut self, first_doc_line: usize) -> usize {
+        if first_doc_line == 0 {
+            self.leading_rows.get()
+        } else {
+            0
+        }
+    }
+
     fn insert_virtual_lines(
         &mut self,
-        _line_end_char_idx: usize,
+        line_end_char_idx: usize,
         _line_end_visual_pos: Position,
         doc_line: usize,
     ) -> Position {
+        // Under soft-wrap, `DocumentFormatter` calls `insert_virtual_lines` at
+        // every wrapped visual row. Defer alignment spacers until the end of
+        // the document line so spacers never split a single wrapped line.
+        let next_line_start = self
+            .text
+            .line_to_char((doc_line + 1).min(self.text.len_lines()));
+        if line_end_char_idx < next_line_start {
+            return Position::default();
+        }
+
         if self.last_emitted_doc_line.get() == Some(doc_line) {
             return Position::default();
         }
@@ -197,20 +250,20 @@ mod tests {
         reverse.invert();
         let mut before_annotations = TextAnnotations::default();
         before_annotations.add_line_annotation(Box::new(
-            DiffAlignment::new(reverse).with_wrapping(
-                before.clone(),
+            DiffAlignment::new(reverse, before.clone()).with_wrapping(
                 peer_format.clone(),
                 format.clone(),
                 100,
             ),
         ));
         let mut after_annotations = TextAnnotations::default();
-        after_annotations.add_line_annotation(Box::new(DiffAlignment::new(handle).with_wrapping(
-            after.clone(),
-            format.clone(),
-            peer_format.clone(),
-            100,
-        )));
+        after_annotations.add_line_annotation(Box::new(
+            DiffAlignment::new(handle, after.clone()).with_wrapping(
+                format.clone(),
+                peer_format.clone(),
+                100,
+            ),
+        ));
         let before_row = DocumentFormatter::new_at_prev_checkpoint(
             before.slice(..),
             &peer_format,
@@ -232,5 +285,148 @@ mod tests {
         .visual_pos
         .row;
         assert_eq!(before_row, after_row);
+    }
+
+    #[tokio::test]
+    async fn unwrapped_replacement_places_spacers_after_last_line_of_hunk() {
+        // Peer has 4 lines in hunk (0..4), current doc has 2 lines (0..2), then shared tail (line 2).
+        let peer = Rope::from("p1\np2\np3\np4\ntail\n");
+        let doc = Rope::from("d1\nd2\ntail\n");
+        let handle = DiffHandle::new(peer.clone(), doc.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while handle.load().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let format = TextFormat::default();
+        let mut annotations = TextAnnotations::default();
+        annotations.add_line_annotation(Box::new(DiffAlignment::new(handle, doc.clone())));
+
+        let rows: Vec<(usize, usize)> = [0usize, 1, 2]
+            .into_iter()
+            .map(|line| {
+                let row = DocumentFormatter::new_at_prev_checkpoint(
+                    doc.slice(..),
+                    &format,
+                    &annotations,
+                    0,
+                )
+                .find(|g| g.line_idx == line)
+                .unwrap()
+                .visual_pos
+                .row;
+                (line, row)
+            })
+            .collect();
+
+        // d1 on row 0, d2 on row 1 (not pushed apart!), 2 spacers on rows 2..4, tail on row 4.
+        assert_eq!(rows, vec![(0, 0), (1, 1), (2, 4)]);
+    }
+
+    #[tokio::test]
+    async fn top_of_file_insertion_reserves_leading_virtual_lines() {
+        let peer = Rope::from("new1\nnew2\nnew3\norig1\norig2\n");
+        let doc = Rope::from("orig1\norig2\n");
+        let handle = DiffHandle::new(peer.clone(), doc.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while handle.load().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let format = TextFormat::default();
+        let mut annotations = TextAnnotations::default();
+        let alignment = DiffAlignment::new(handle, doc.clone());
+        let handles = alignment.handles();
+        annotations.add_line_annotation(Box::new(alignment));
+
+        let orig1_row =
+            DocumentFormatter::new_at_prev_checkpoint(doc.slice(..), &format, &annotations, 0)
+                .find(|g| g.line_idx == 0)
+                .unwrap()
+                .visual_pos
+                .row;
+        let orig2_row =
+            DocumentFormatter::new_at_prev_checkpoint(doc.slice(..), &format, &annotations, 0)
+                .find(|g| g.line_idx == 1)
+                .unwrap()
+                .visual_pos
+                .row;
+
+        assert_eq!(handles.leading.get(), 3);
+        assert_eq!(orig1_row, 3);
+        assert_eq!(orig2_row, 4);
+
+        // Scrolling smoothly across leading virtual rows 0..=4 using view_offset_at_visual_offset.
+        let mut anchor = 0;
+        let mut v_off = 0;
+        let mut trace = vec![(anchor, v_off)];
+        for _ in 0..4 {
+            (anchor, v_off) = helix_core::view_offset_at_visual_offset(
+                doc.slice(..),
+                anchor,
+                v_off as isize + 1,
+                &format,
+                &annotations,
+                true,
+            );
+            trace.push((anchor, v_off));
+        }
+        assert_eq!(trace, vec![(0, 0), (0, 1), (0, 2), (0, 3), (6, 0)]);
+    }
+
+    #[tokio::test]
+    async fn soft_wrapped_line_defers_spacers_until_last_visual_row() {
+        let peer = Rope::from(
+            "this is a long wrapped line spanning rows\nshort 1\nshort 2\ntail\n",
+        );
+        let doc = Rope::from("this is a long wrapped line spanning rows\ntail\n");
+        let handle = DiffHandle::new(peer.clone(), doc.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while handle.load().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let format = TextFormat {
+            soft_wrap: true,
+            viewport_width: 15,
+            ..TextFormat::default()
+        };
+        let mut annotations = TextAnnotations::default();
+        annotations.add_line_annotation(Box::new(
+            DiffAlignment::new(handle, doc.clone()).with_wrapping(
+                format.clone(),
+                format.clone(),
+                100,
+            ),
+        ));
+
+        let mut line0_rows: Vec<usize> =
+            DocumentFormatter::new_at_prev_checkpoint(doc.slice(..), &format, &annotations, 0)
+                .filter(|g| g.line_idx == 0)
+                .map(|g| g.visual_pos.row)
+                .collect();
+        line0_rows.dedup();
+        // Line 0 wraps across consecutive visual rows without any gap between wrapped rows.
+        assert!(line0_rows.len() >= 3);
+        let expected_consecutive: Vec<usize> = (0..line0_rows.len()).collect();
+        assert_eq!(line0_rows, expected_consecutive);
+
+        // Spacers appear *after* the last wrapped visual row of line 0, before tail (line 1).
+        let tail_row =
+            DocumentFormatter::new_at_prev_checkpoint(doc.slice(..), &format, &annotations, 0)
+                .find(|g| g.line_idx == 1)
+                .unwrap()
+                .visual_pos
+                .row;
+        assert_eq!(tail_row, line0_rows.len() + 2);
     }
 }

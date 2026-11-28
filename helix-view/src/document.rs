@@ -151,6 +151,9 @@ pub struct GitRevision {
     /// not the ref, names the snapshot: `HEAD` moves on and the text here does
     /// not. `None` when the text is not a commit's, like an index stage.
     pub commit: Option<String>,
+    /// Whether `path` actually existed in `git_ref` (false for an empty base
+    /// pane of a newly added file or a synthetic deleted working-tree pane).
+    pub exists_in_revision: bool,
 }
 
 struct ViewDiff {
@@ -2010,6 +2013,7 @@ impl Document {
             path: real_path.to_path_buf(),
             git_ref: git_ref.to_string(),
             commit,
+            exists_in_revision: true,
         });
         let filename = real_path
             .file_name()

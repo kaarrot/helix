@@ -107,15 +107,30 @@ pub fn diff<'doc>(
     // char highlighting (which uses the same diff orientation). Only a
     // genuine split (two distinct views) gets this treatment; single-pane diff
     // views and the ordinary git gutter keep per-hunk coloring.
-    let side_style = editor.diff.views.get(&view.id).and_then(|state| {
-        (state.base_view_id != state.working_view_id).then(|| {
-            if state.is_base_view(view.id) {
-                deleted
-            } else {
-                added
-            }
+    let side_style = editor
+        .diff
+        .views
+        .get(&view.id)
+        .and_then(|state| {
+            (state.base_view_id != state.working_view_id).then(|| {
+                if state.is_base_view(view.id) {
+                    deleted
+                } else {
+                    added
+                }
+            })
         })
-    });
+        .or_else(|| {
+            editor.diff.merge_views.get(&view.id).and_then(|state| {
+                if view.id == state.ours_view_id {
+                    Some(deleted)
+                } else if view.id == state.theirs_view_id {
+                    Some(added)
+                } else {
+                    None
+                }
+            })
+        });
 
     if let Some(diff_handle) = doc.diff_handle_for_view(view.id) {
         let hunks = diff_handle.load();

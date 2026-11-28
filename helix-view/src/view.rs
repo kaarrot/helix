@@ -9,11 +9,11 @@ use crate::{
 };
 
 use helix_core::{
-    char_idx_at_visual_offset,
+    char_idx_at_visual_block_offset, char_idx_at_visual_offset,
     doc_formatter::TextFormat,
     text_annotations::TextAnnotations,
-    visual_offset_from_anchor, visual_offset_from_block, Position, RopeSlice, Selection,
-    Transaction,
+    view_offset_at_visual_offset, visual_offset_from_anchor, visual_offset_from_block, Position,
+    RopeSlice, Selection, Transaction,
     VisualOffsetError::{PosAfterMaxRow, PosBeforeAnchorRow},
 };
 
@@ -124,6 +124,11 @@ pub struct ViewPosition {
     pub vertical_offset: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct DiffAlignmentPeer {
+    pub peer_text_format: TextFormat,
+}
+
 #[derive(Clone)]
 pub struct View {
     pub id: ViewId,
@@ -154,6 +159,10 @@ pub struct View {
     // left to future work. For now we treat all views as focused and give them
     // each their own handler.
     pub diagnostics_handler: DiagnosticsHandler,
+    /// Cached peer formatting when this view is part of a split side-by-side
+    /// diff session so all `View::text_annotations` callers (layout, scroll,
+    /// cursor, mouse hit-testing, popups, rendering) see diff alignment spacers.
+    pub diff_alignment: Option<DiffAlignmentPeer>,
 }
 
 impl fmt::Debug for View {
@@ -179,6 +188,7 @@ impl View {
             gutters,
             doc_revisions: HashMap::new(),
             diagnostics_handler: DiagnosticsHandler::new(),
+            diff_alignment: None,
         }
     }
 
@@ -293,8 +303,14 @@ impl View {
             } else {
                 viewport.height as isize - scrolloff_bottom as isize - 1
             };
-            (offset.anchor, offset.vertical_offset) =
-                char_idx_at_visual_offset(doc_text, cursor, -v_off, 0, &text_fmt, &annotations);
+            (offset.anchor, offset.vertical_offset) = view_offset_at_visual_offset(
+                doc_text,
+                cursor,
+                -v_off,
+                &text_fmt,
+                &annotations,
+                false,
+            );
         }
 
         if text_fmt.soft_wrap {
@@ -420,7 +436,7 @@ impl View {
             pos,
             &text_fmt,
             &annotations,
-            viewport.height as usize,
+            viewport.height as usize + view_offset.vertical_offset,
         )
         .ok()?
         .0;
@@ -442,6 +458,19 @@ impl View {
         doc: &'a Document,
         theme: Option<&Theme>,
     ) -> TextAnnotations<'a> {
+        self.text_annotations_with_diff_alignment(doc, theme).0
+    }
+
+    /// Get the text annotations together with shared diff-alignment spacer handles
+    /// when this view is part of a split side-by-side diff session.
+    pub fn text_annotations_with_diff_alignment<'a>(
+        &self,
+        doc: &'a Document,
+        theme: Option<&Theme>,
+    ) -> (
+        TextAnnotations<'a>,
+        Option<crate::annotations::diff::AlignmentHandles>,
+    ) {
         let mut text_annotations = TextAnnotations::default();
 
         if let Some(labels) = doc.jump_labels.get(&self.id) {
@@ -510,7 +539,27 @@ impl View {
             ));
         }
 
-        text_annotations
+        let alignment_handles = if let (Some(peer), Some(diff_handle)) = (
+            self.diff_alignment.as_ref(),
+            doc.diff_handle_for_view(self.id),
+        ) {
+            let alignment = crate::annotations::diff::DiffAlignment::new(
+                diff_handle.clone(),
+                doc.text().clone(),
+            )
+            .with_wrapping(
+                doc.text_format(width, theme),
+                peer.peer_text_format.clone(),
+                self.inner_height(),
+            );
+            let handles = alignment.handles();
+            text_annotations.add_line_annotation(Box::new(alignment));
+            Some(handles)
+        } else {
+            None
+        };
+
+        (text_annotations, alignment_handles)
     }
 
     pub fn text_pos_at_screen_coords(
@@ -556,6 +605,28 @@ impl View {
 
         let text_row = row as usize + view_offset.vertical_offset;
         let text_col = column as usize + view_offset.horizontal_offset;
+
+        if view_offset.anchor == 0 {
+            annotations.reset_pos(0);
+            let leading = annotations.leading_virtual_lines(0);
+            if leading > 0 {
+                if text_row < leading {
+                    return (!ignore_virtual_text).then_some(0);
+                }
+                let (char_idx, virt_lines) = char_idx_at_visual_block_offset(
+                    text,
+                    0,
+                    text_row,
+                    text_col,
+                    &text_fmt,
+                    annotations,
+                );
+                if virt_lines != 0 && ignore_virtual_text {
+                    return None;
+                }
+                return Some(char_idx);
+            }
+        }
 
         let (char_idx, virt_lines) = char_idx_at_visual_offset(
             text,
@@ -681,48 +752,6 @@ impl View {
 
         if let Some(transaction) = doc.history.get_mut().changes_since(current_revision) {
             self.apply(&transaction, doc);
-        }
-    }
-
-    /// Hook virtual-line alignment spacers into the text annotations for this
-    /// view when it is part of a side-by-side diff session.
-    pub fn apply_diff_alignment<'a>(
-        &self,
-        doc: &'a Document,
-        text_annotations: &mut helix_core::text_annotations::TextAnnotations<'a>,
-        diff_views: &std::collections::HashMap<ViewId, crate::diff_view::DiffViewState>,
-        documents: &'a std::collections::BTreeMap<DocumentId, Document>,
-        tree: &crate::tree::Tree,
-    ) -> Option<crate::annotations::diff::AlignmentPadding> {
-        let Some(diff_state) = diff_views.get(&self.id).filter(|state| state.is_split()) else {
-            return None;
-        };
-        let other_doc_id = if diff_state.is_base_view(self.id) {
-            diff_state.working_doc_id
-        } else {
-            diff_state.base_doc_id
-        };
-        let other_view_id = if diff_state.is_base_view(self.id) {
-            diff_state.working_view_id
-        } else {
-            diff_state.base_view_id
-        };
-        if let (Some(diff_handle), Some(other_doc)) = (
-            doc.diff_handle_for_view(self.id),
-            documents.get(&other_doc_id),
-        ) {
-            let alignment = crate::annotations::diff::DiffAlignment::new(diff_handle.clone())
-                .with_wrapping(
-                    doc.text().clone(),
-                    doc.text_format(self.inner_width(doc), None),
-                    other_doc.text_format(tree.get(other_view_id).inner_width(other_doc), None),
-                    self.inner_height(),
-                );
-            let padding = alignment.padding_rows();
-            text_annotations.add_line_annotation(Box::new(alignment));
-            Some(padding)
-        } else {
-            None
         }
     }
 }

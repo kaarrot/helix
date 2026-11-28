@@ -1952,6 +1952,8 @@ impl Editor {
             }
         }
 
+        self.sync_diff_alignment_views();
+
         for (view, _) in self.tree.views_mut() {
             let doc = doc_mut!(self, &view.doc);
             view.sync_changes(doc);
@@ -2013,11 +2015,7 @@ impl Editor {
                             .traverse()
                             .any(|(_, v)| v.doc == current_doc_id && v.id != view_id);
                     let leaving_diff = self.leaves_diff(view_id, id);
-                    let leaving_merge = self
-                        .diff
-                        .merge_views
-                        .get(&view_id)
-                        .is_some_and(|state| id != state.doc_in_view(view_id));
+                    let leaving_merge = self.leaves_merge(view_id, id);
                     (view_id, remove_empty_scratch, leaving_diff, leaving_merge)
                 };
 
@@ -2831,13 +2829,71 @@ impl Editor {
     ) -> crate::view::ViewPosition {
         let source_anchor_line = source_doc.text().char_to_line(source_offset.anchor);
 
-        let (mapped_line, hunk_starts) = if source_is_after {
+        let mapping_handle = if source_is_after {
             let mut inverted = diff_handle.clone();
             inverted.invert();
-            Self::map_line_before_to_after_with_hunk(source_anchor_line, &inverted)
+            inverted
         } else {
-            Self::map_line_before_to_after_with_hunk(source_anchor_line, diff_handle)
+            diff_handle.clone()
         };
+
+        // Handle top-of-file insertions/deletions where one side has leading
+        // virtual spacer rows before line 0 so scrolling stays locked row-for-row.
+        {
+            let diff = mapping_handle.load();
+            if diff.len() > 0 {
+                let first = diff.nth_hunk(0);
+                let src_start = first.before.start as usize;
+                let src_end = first.before.end as usize;
+                let dst_start = first.after.start as usize;
+                let dst_end = first.after.end as usize;
+                if src_start == 0 && dst_start == 0 {
+                    if src_end > 0 && dst_end == 0 && target_doc.text().len_chars() > 0 {
+                        // Target pane has `src_end` leading spacers before line 0.
+                        if source_anchor_line < src_end {
+                            return crate::view::ViewPosition {
+                                anchor: 0,
+                                vertical_offset: source_anchor_line
+                                    .saturating_add(source_offset.vertical_offset),
+                                horizontal_offset: source_offset.horizontal_offset,
+                            };
+                        } else if source_anchor_line == src_end {
+                            return crate::view::ViewPosition {
+                                anchor: 0,
+                                vertical_offset: src_end
+                                    .saturating_add(source_offset.vertical_offset),
+                                horizontal_offset: source_offset.horizontal_offset,
+                            };
+                        }
+                    } else if src_end == 0 && dst_end > 0 && source_doc.text().len_chars() > 0 {
+                        // Source pane has `dst_end` leading spacers before line 0.
+                        if source_anchor_line == 0 {
+                            if source_offset.vertical_offset < dst_end {
+                                let target_line = source_offset
+                                    .vertical_offset
+                                    .min(target_doc.text().len_lines().saturating_sub(1));
+                                return crate::view::ViewPosition {
+                                    anchor: target_doc.text().line_to_char(target_line),
+                                    vertical_offset: 0,
+                                    horizontal_offset: source_offset.horizontal_offset,
+                                };
+                            } else {
+                                let target_line = dst_end
+                                    .min(target_doc.text().len_lines().saturating_sub(1));
+                                return crate::view::ViewPosition {
+                                    anchor: target_doc.text().line_to_char(target_line),
+                                    vertical_offset: source_offset.vertical_offset - dst_end,
+                                    horizontal_offset: source_offset.horizontal_offset,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (mapped_line, hunk_starts) =
+            Self::map_line_before_to_after_with_hunk(source_anchor_line, &mapping_handle);
 
         let target_line = if let Some((source_hunk_start, target_hunk_start)) = hunk_starts {
             let source_to_hunk = source_hunk_start as i64 - source_anchor_line as i64;
@@ -3058,23 +3114,28 @@ impl Editor {
         let annotations = view.text_annotations(doc, None);
         // A goto can leave anchor at line 1 with a large vertical offset.
         // Map the actual viewport line, including its wrapped-row offset.
-        let (anchor, extra) = helix_core::char_idx_at_visual_offset(
+        let (anchor, extra) = helix_core::view_offset_at_visual_offset(
             doc.text().slice(..),
             offset.anchor,
             offset.vertical_offset as isize,
-            0,
             &format,
             &annotations,
+            true,
         );
-        let (position, block_start) = helix_core::visual_offset_from_block(
-            doc.text().slice(..),
-            anchor,
-            anchor,
-            &format,
-            &annotations,
-        );
-        offset.anchor = block_start;
-        offset.vertical_offset = position.row.saturating_add(extra);
+        if anchor == 0 {
+            offset.anchor = 0;
+            offset.vertical_offset = extra;
+        } else {
+            let (position, block_start) = helix_core::visual_offset_from_block(
+                doc.text().slice(..),
+                anchor,
+                anchor,
+                &format,
+                &annotations,
+            );
+            offset.anchor = block_start;
+            offset.vertical_offset = position.row.saturating_add(extra);
+        }
         drop(annotations);
         self.documents
             .get_mut(&doc_id)?
@@ -3086,16 +3147,16 @@ impl Editor {
     // Split diff view
     // -------------------------------------------------------------------------
 
-    fn get_diff_content_or_empty(path: &Path, git_ref: &str) -> Result<Vec<u8>, Error> {
+    fn get_diff_content_or_empty(path: &Path, git_ref: &str) -> Result<(Vec<u8>, bool), Error> {
         #[cfg(feature = "git")]
         match helix_vcs::git::get_diff_base_from_ref(path, git_ref) {
-            Ok(content) => Ok(content),
+            Ok(content) => Ok((content, true)),
             Err(err) => {
                 let is_missing = err
                     .chain()
                     .any(|e| e.is::<helix_vcs::git::FileNotFoundInRevision>());
                 if is_missing {
-                    Ok(Vec::new())
+                    Ok((Vec::new(), false))
                 } else {
                     Err(err.into())
                 }
@@ -3157,9 +3218,10 @@ impl Editor {
         }
         // Read from the commit just resolved, so the text is that commit's even
         // if the ref moves again in between.
-        let content = Self::get_diff_content_or_empty(path, commit.as_deref().unwrap_or(git_ref))
-            .map_err(|e| anyhow::anyhow!("Failed to fetch '{}': {}", git_ref, e))?;
-        let doc = Document::from_git_revision(
+        let (content, exists_in_revision) =
+            Self::get_diff_content_or_empty(path, commit.as_deref().unwrap_or(git_ref))
+                .map_err(|e| anyhow::anyhow!("Failed to fetch '{}': {}", git_ref, e))?;
+        let mut doc = Document::from_git_revision(
             content,
             path,
             git_ref,
@@ -3167,6 +3229,9 @@ impl Editor {
             self.config.clone(),
             self.syn_loader.clone(),
         )?;
+        if let Some(revision) = doc.git_revision.as_mut() {
+            revision.exists_in_revision = exists_in_revision;
+        }
         Ok(PreparedGitRevision::New(Box::new(doc)))
     }
 
@@ -3215,6 +3280,7 @@ impl Editor {
 
     /// Share one differ worker between a minus-side (base) doc and a plus-side
     /// (working/target) doc. Edits to either side then update both gutters.
+    #[cfg(feature = "git")]
     fn link_shared_diff_handles(&mut self, base_doc_id: DocumentId, working_doc_id: DocumentId) {
         let base_text = self
             .documents
@@ -3260,6 +3326,40 @@ impl Editor {
             .set_view_diff(state.working_view_id, working_handle);
         self.diff.views.insert(state.base_view_id, state.clone());
         self.diff.views.insert(state.working_view_id, state);
+        self.sync_diff_alignment_views();
+    }
+
+    pub fn sync_diff_alignment_views(&mut self) {
+        let updates: Vec<(ViewId, Option<crate::view::DiffAlignmentPeer>)> = self
+            .tree
+            .views()
+            .map(|(view, _)| {
+                let peer = self
+                    .diff
+                    .views
+                    .get(&view.id)
+                    .filter(|state| state.is_split())
+                    .and_then(|state| {
+                        let (other_view_id, other_doc_id) = if state.is_base_view(view.id) {
+                            (state.working_view_id, state.working_doc_id)
+                        } else {
+                            (state.base_view_id, state.base_doc_id)
+                        };
+                        let other_view = self.tree.try_get(other_view_id)?;
+                        let other_doc = self.documents.get(&other_doc_id)?;
+                        Some(crate::view::DiffAlignmentPeer {
+                            peer_text_format: other_doc
+                                .text_format(other_view.inner_width(other_doc), None),
+                        })
+                    });
+                (view.id, peer)
+            })
+            .collect();
+        for (view_id, peer) in updates {
+            if self.tree.contains(view_id) {
+                self.tree.get_mut(view_id).diff_alignment = peer;
+            }
+        }
     }
 
     /// A comparison replaces only the focused pane and its old partner.
@@ -3347,6 +3447,9 @@ impl Editor {
             // Git-revision documents get a cache path so LSP can open them.
             // A deleted working file has to stay pathless, or `:w` recreates it.
             working_doc.set_path(None);
+            if let Some(revision) = working_doc.git_revision.as_mut() {
+                revision.exists_in_revision = false;
+            }
             self.new_document(working_doc)
         } else {
             self.open(&working_path, Action::Load)?
@@ -3624,6 +3727,13 @@ impl Editor {
             .is_some_and(|state| doc_id != state.doc_in_view(view_id))
     }
 
+    pub fn leaves_merge(&self, view_id: ViewId, doc_id: DocumentId) -> bool {
+        self.diff
+            .merge_views
+            .get(&view_id)
+            .is_some_and(|state| doc_id != state.doc_in_view(view_id))
+    }
+
     /// Active and suspended comparisons both keep their buffers alive.
     fn diff_document_is_referenced(&self, doc_id: DocumentId) -> bool {
         self.diff
@@ -3822,6 +3932,7 @@ impl Editor {
             self.diff.views.remove(&diff_state.base_view_id);
             self.diff.views.remove(&diff_state.working_view_id);
             self.unlink_diff_documents(&diff_state);
+            self.sync_diff_alignment_views();
             if diff_state.is_split()
                 && view_id == diff_state.working_view_id
                 && self.tree.contains(diff_state.base_view_id)
@@ -3844,7 +3955,11 @@ impl Editor {
         }
     }
 
-    fn close_merge_session_leaving_view(&mut self, view_id: ViewId, keep_documents: &[DocumentId]) {
+    pub fn close_merge_session_leaving_view(
+        &mut self,
+        view_id: ViewId,
+        keep_documents: &[DocumentId],
+    ) {
         if let Some(state) = self.take_merge_state(view_id) {
             for id in [
                 Some(state.ours_doc_id),
@@ -3886,6 +4001,7 @@ impl Editor {
             self.forget_suspended_diffs(diff_state.base_view_id);
             self.forget_suspended_diffs(diff_state.working_view_id);
             self.unlink_diff_documents(&diff_state);
+            self.sync_diff_alignment_views();
 
             if diff_state.close_base_doc_on_close
                 && !self.diff_document_is_referenced(diff_state.base_doc_id)

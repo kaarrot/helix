@@ -230,10 +230,14 @@ impl Diff<'_> {
     /// Iterates over all hunks that intersect with the given line ranges.
     ///
     /// Hunks are returned at most once even when intersecting with multiple of the line
-    /// ranges.
-    pub fn hunks_intersecting_line_ranges<I>(&self, line_ranges: I) -> impl Iterator<Item = &Hunk>
+    /// ranges. When the diff is inverted, returned hunks are inverted to match
+    /// [`Self::nth_hunk`] and [`Self::diff_base`]/[`Self::doc`].
+    pub fn hunks_intersecting_line_ranges<'a, I>(
+        &'a self,
+        line_ranges: I,
+    ) -> impl Iterator<Item = Hunk> + 'a
     where
-        I: Iterator<Item = (usize, usize)>,
+        I: Iterator<Item = (usize, usize)> + 'a,
     {
         HunksInLineRangesIter {
             hunks: &self.diff.hunks,
@@ -284,7 +288,7 @@ pub struct HunksInLineRangesIter<'a, I: Iterator<Item = (usize, usize)>> {
 }
 
 impl<'a, I: Iterator<Item = (usize, usize)>> Iterator for HunksInLineRangesIter<'a, I> {
-    type Item = &'a Hunk;
+    type Item = Hunk;
 
     fn next(&mut self) -> Option<Self::Item> {
         let hunk_range = if self.inverted {
@@ -306,11 +310,47 @@ impl<'a, I: Iterator<Item = (usize, usize)>> Iterator for HunksInLineRangesIter<
                 // If the hunk under the cursor overlaps with this line range, emit it
                 // and move the cursor up so that the hunk cannot be emitted twice.
                 self.cursor += 1;
-                return Some(hunk);
+                return Some(if self.inverted {
+                    hunk.invert()
+                } else {
+                    hunk.clone()
+                });
             } else {
                 // Otherwise, go to the next line range.
                 self.line_ranges.next();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hunks_intersecting_line_ranges_inverts_hunks_when_inverted() {
+        let base = Rope::from("a\n");
+        let working = Rope::from("x\ny\nz\nw\n");
+        let mut handle = DiffHandle::new(base, working);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while handle.load().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        handle.invert();
+        let diff = handle.load();
+        assert_eq!(diff.diff_base().to_string(), "x\ny\nz\nw\n");
+        assert_eq!(diff.doc().to_string(), "a\n");
+
+        let hunks: Vec<Hunk> = diff
+            .hunks_intersecting_line_ranges(std::iter::once((0, 0)))
+            .collect();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0], diff.nth_hunk(0));
+        assert_eq!(hunks[0].before, 0..4);
+        assert_eq!(hunks[0].after, 0..1);
     }
 }

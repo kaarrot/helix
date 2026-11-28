@@ -21,6 +21,9 @@ pub struct LinePos {
     /// Indicates whether the given visual line
     /// is the first visual line of the given document line
     pub first_visual_line: bool,
+    /// Indicates whether the given visual line
+    /// is the last visual line of the given document line
+    pub last_visual_line: bool,
     /// The line index of the document line that contains the given visual line
     pub doc_line: usize,
     /// Vertical offset from the top of the inner view area
@@ -71,18 +74,26 @@ pub fn render_text(
     theme: &Theme,
     mut decorations: DecorationManager,
 ) {
-    let row_off = visual_offset_from_block(text, anchor, anchor, text_fmt, text_annotations)
-        .0
-        .row;
+    let row_off = if anchor == 0 {
+        0
+    } else {
+        visual_offset_from_block(text, anchor, anchor, text_fmt, text_annotations)
+            .0
+            .row
+    };
 
     let mut formatter =
         DocumentFormatter::new_at_prev_checkpoint(text, text_fmt, text_annotations, anchor);
+    if anchor == 0 && text_annotations.leading_virtual_lines(0) > 0 {
+        decorations.render_leading_virtual_lines(renderer);
+    }
     let mut syntax_highlighter =
         SyntaxHighlighter::new(syntax_highlighter, text, theme, renderer.text_style);
     let mut overlay_highlighter = OverlayHighlighter::new(overlay_highlights, theme);
 
     let mut last_line_pos = LinePos {
         first_visual_line: false,
+        last_visual_line: false,
         doc_line: usize::MAX,
         visual_line: u16::MAX,
     };
@@ -93,6 +104,7 @@ pub fn render_text(
 
     loop {
         let Some(mut grapheme) = formatter.next() else {
+            last_line_pos.last_visual_line = true;
             break;
         };
 
@@ -108,6 +120,7 @@ pub fn render_text(
 
         // if the end of the viewport is reached stop rendering
         if grapheme.visual_pos.row as u16 >= renderer.viewport.height + renderer.offset.row as u16 {
+            last_line_pos.last_visual_line = grapheme.line_idx != last_line_pos.doc_line;
             break;
         }
 
@@ -121,10 +134,12 @@ pub fn render_text(
                 // draw indent guides for the last line
                 renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
                 is_in_indent_area = true;
+                last_line_pos.last_visual_line = grapheme.line_idx != last_line_pos.doc_line;
                 decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
             }
             last_line_pos = LinePos {
                 first_visual_line: grapheme.line_idx != last_line_pos.doc_line,
+                last_visual_line: false,
                 doc_line: grapheme.line_idx,
                 visual_line: grapheme.visual_pos.row as u16,
             };
@@ -168,8 +183,10 @@ pub fn render_text(
         last_line_end = grapheme.visual_pos.col + grapheme_width;
     }
 
-    renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
-    decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
+    if last_line_pos.doc_line != usize::MAX {
+        renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
+        decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
+    }
 }
 
 #[derive(Debug)]

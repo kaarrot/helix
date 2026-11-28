@@ -216,11 +216,19 @@ impl<'t> DocumentFormatter<'t> {
         let block_line_idx = text.char_to_line(char_idx.min(text.len_chars()));
         let block_char_idx = text.line_to_char(block_line_idx);
         annotations.reset_pos(block_char_idx);
+        let leading_rows = if block_line_idx == 0 {
+            annotations.leading_virtual_lines(0)
+        } else {
+            0
+        };
 
         DocumentFormatter {
             text_fmt,
             annotations,
-            visual_pos: Position { row: 0, col: 0 },
+            visual_pos: Position {
+                row: leading_rows,
+                col: 0,
+            },
             graphemes: text.slice(block_char_idx..).graphemes(),
             char_pos: block_char_idx,
             exhausted: false,

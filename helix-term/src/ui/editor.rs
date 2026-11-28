@@ -93,18 +93,12 @@ impl EditorView {
 
         let view_offset = doc.view_offset(view.id);
 
-        let mut text_annotations = view.text_annotations(doc, Some(theme));
-        let alignment = view.apply_diff_alignment(
-            doc,
-            &mut text_annotations,
-            &editor.diff.views,
-            &editor.documents,
-            &editor.tree,
-        );
+        let (text_annotations, alignment) =
+            view.text_annotations_with_diff_alignment(doc, Some(theme));
         let mut decorations = DecorationManager::default();
 
-        if let Some(padding) = alignment {
-            decorations.add_decoration(diff::DiffSpacerDecoration::new(padding, theme));
+        if let Some(handles) = alignment {
+            decorations.add_decoration(diff::DiffSpacerDecoration::new(handles, area, theme));
         }
 
         if is_focused && config.cursorline {

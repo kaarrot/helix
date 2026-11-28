@@ -43,13 +43,15 @@ struct IntralineRange {
 /// Paints a tinted background on virtual spacer lines produced by `DiffAlignment`
 /// so the "no content here" regions are visually distinct from real lines.
 pub(super) struct DiffSpacerDecoration {
-    spacer_rows: helix_view::annotations::diff::AlignmentPadding,
+    handles: helix_view::annotations::diff::AlignmentHandles,
+    pane_area: Rect,
     style: Style,
 }
 
 impl DiffSpacerDecoration {
     pub(super) fn new(
-        padding: helix_view::annotations::diff::AlignmentPadding,
+        handles: helix_view::annotations::diff::AlignmentHandles,
+        pane_area: Rect,
         theme: &Theme,
     ) -> Self {
         let style = theme.try_get("ui.diff.spacer").unwrap_or_else(|| {
@@ -72,24 +74,47 @@ impl DiffSpacerDecoration {
                     };
                     Style::default().bg(Color::Rgb(r, g, b))
                 }
-                _ => Style::default().bg(Color::Gray),
+                _ => theme
+                    .try_get("ui.cursorline.secondary")
+                    .and_then(|s| s.bg)
+                    .map(|bg| Style::default().bg(bg))
+                    .unwrap_or_else(|| Style::default().bg(Color::Gray)),
             }
         });
         Self {
-            spacer_rows: padding,
+            handles,
+            pane_area,
             style,
         }
     }
 }
 
 impl Decoration for DiffSpacerDecoration {
+    fn render_leading_virt_lines(&mut self, renderer: &mut TextRenderer, row_offset: u16) -> usize {
+        let rows = self.handles.leading.get();
+        for i in 0..rows {
+            let y = row_offset + i as u16;
+            if y >= renderer.offset.row as u16 + renderer.viewport.height {
+                break;
+            }
+            renderer.set_style(
+                Rect::new(self.pane_area.x, y, self.pane_area.width, 1),
+                self.style,
+            );
+        }
+        rows
+    }
+
     fn render_virt_lines(
         &mut self,
         renderer: &mut TextRenderer,
         pos: LinePos,
         virt_off: Position,
     ) -> Position {
-        let padding = self.spacer_rows.borrow();
+        if !pos.last_visual_line {
+            return Position::default();
+        }
+        let padding = self.handles.padding.borrow();
         let rows = padding
             .binary_search_by_key(&pos.doc_line, |(line, _)| *line)
             .ok()
@@ -103,7 +128,7 @@ impl Decoration for DiffSpacerDecoration {
                     break;
                 }
                 renderer.set_style(
-                    Rect::new(renderer.viewport.x, y, renderer.viewport.width, 1),
+                    Rect::new(self.pane_area.x, y, self.pane_area.width, 1),
                     self.style,
                 );
             }

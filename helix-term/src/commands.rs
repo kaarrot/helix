@@ -3207,7 +3207,7 @@ fn global_search(cx: &mut Context) {
         number_style: cx.editor.theme.get("constant.numeric.integer"),
         colon_style: cx.editor.theme.get("punctuation"),
         search_root: helix_stdx::env::current_working_dir(),
-        current_file: doc!(cx.editor).path().cloned(),
+        current_file: doc!(cx.editor).workspace_path().cloned(),
     };
 
     let columns = [
@@ -3246,6 +3246,7 @@ fn global_search(cx: &mut Context) {
 
         let documents: Vec<_> = editor
             .documents()
+            .filter(|doc| doc.git_revision.is_none())
             .map(|doc| (doc.path().cloned(), doc.text().to_owned()))
             .collect();
 
@@ -3322,6 +3323,12 @@ fn global_search(cx: &mut Context) {
             for phase in global_search_phases(current_file, search_root.clone()) {
                 match phase {
                     SearchPhase::File(file) => {
+                        let is_open = documents
+                            .iter()
+                            .any(|(doc_path, _)| doc_path.as_deref() == Some(file.as_path()));
+                        if !is_open && !file.is_file() {
+                            continue;
+                        }
                         let mut searcher = searcher.clone();
                         if search_entry(&file, &mut searcher, &matcher, &documents, &injector) {
                             break;
@@ -3799,7 +3806,7 @@ fn file_picker(cx: &mut Context) {
 
 fn file_picker_in_current_buffer_directory(cx: &mut Context) {
     let doc_dir = doc!(cx.editor)
-        .path()
+        .workspace_path()
         .and_then(|path| path.parent().map(|path| path.to_path_buf()));
 
     let path = match doc_dir {
@@ -3848,7 +3855,7 @@ fn file_explorer(cx: &mut Context) {
 
 fn file_explorer_in_current_buffer_directory(cx: &mut Context) {
     let doc_dir = doc!(cx.editor)
-        .path()
+        .workspace_path()
         .and_then(|path| path.parent().map(|path| path.to_path_buf()));
 
     let path = match doc_dir {

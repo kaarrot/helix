@@ -5136,4 +5136,81 @@ mod navigation {
         harness.close(&mut app).await?;
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn split_diff_panes_stay_aligned_with_review_draft_and_composer() -> anyhow::Result<()> {
+        let repo = GitRepoFixture::new()?;
+        repo.write_file("aligned.txt", "first_old\nsecond_line\nthird_line\n")?;
+        repo.commit_all("base")?;
+        repo.write_file("aligned.txt", "first_new\nsecond_line\nthird_line\n")?;
+
+        let _cwd = CwdGuard::enter(repo.path()).await?;
+        let file = repo.file("aligned.txt");
+
+        let mut app = AppBuilder::new().with_file(&file, None).build()?;
+        app.resize_test_terminal(100, 20);
+        let mut harness = AppTestHarness::new();
+
+        app.editor
+            .open_diff_view(&file, "HEAD", Some(true))
+            .expect("split diff should open");
+        harness
+            .pump(&mut app, std::time::Duration::from_millis(400))
+            .await;
+        assert_eq!(
+            app.editor.tree.views().count(),
+            2,
+            "expected side-by-side split diff"
+        );
+
+        let assert_second_line_aligned = |app: &Application, stage: &str| {
+            let rows = app.rendered_text();
+            let matching_rows: Vec<(usize, &String)> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.contains("second_line"))
+                .collect();
+            assert_eq!(
+                matching_rows.len(),
+                1,
+                "{stage}: `second_line` should appear on the exact same screen row in both panes, got: {matching_rows:#?}\nfull:\n{}",
+                rows.join("\n")
+            );
+            assert_eq!(
+                matching_rows[0].1.matches("second_line").count(),
+                2,
+                "{stage}: both panes should render `second_line` on row {}: {:?}",
+                matching_rows[0].0,
+                matching_rows[0].1
+            );
+        };
+
+        assert_second_line_aligned(&app, "initial split diff");
+
+        // Open composer on line 1 in working pane.
+        harness
+            .send_keys_pumping(
+                &mut app,
+                "<space>mRcDraft note",
+                std::time::Duration::from_millis(200),
+            )
+            .await?;
+        assert_second_line_aligned(&app, "while composer is open");
+
+        // Save draft box.
+        harness
+            .send_keys_pumping(&mut app, "<C-s>", std::time::Duration::from_millis(200))
+            .await?;
+        assert_second_line_aligned(&app, "with saved draft box");
+
+        // Hide review boxes and verify alignment holds.
+        harness
+            .send_keys_pumping(&mut app, "<space>mRh", std::time::Duration::from_millis(200))
+            .await?;
+        assert_second_line_aligned(&app, "after hiding review boxes");
+
+        let _ = app.close().await;
+        Ok(())
+    }
+
 }

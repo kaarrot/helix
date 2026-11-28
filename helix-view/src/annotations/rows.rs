@@ -245,27 +245,22 @@ impl VirtualRowPlanBuilder {
             if let Some(fold) =
                 helix_core::fold::fold_at(annotations.folds(), text.line_to_char(line))
             {
-                line = text.char_to_line(fold.end);
+                let header = fold.header_line(text.slice(..));
+                let hidden = fold.lines(text.slice(..));
+                for hidden_line in hidden.start..hidden.end {
+                    if let Some(peer_line) =
+                        peer_line_for(diff_handle, hidden_line).filter(|&l| l < peer.len_lines())
+                    {
+                        let peer_h = line_height(peer, peer_line, peer_format, peer_annotations);
+                        if peer_h > 0 {
+                            *padding.entry(header).or_default() += peer_h;
+                        }
+                    }
+                }
+                line = hidden.end;
                 continue;
             }
-            let mut peer_line = Some(line);
-            for index in 0..diff.len() {
-                let hunk = diff.nth_hunk(index);
-                if line < hunk.after.start as usize {
-                    break;
-                }
-                if line < hunk.after.end as usize {
-                    let offset = line - hunk.after.start as usize;
-                    peer_line = (offset < hunk.before.len() as usize)
-                        .then_some(hunk.before.start as usize + offset);
-                    break;
-                }
-                peer_line = Some(
-                    line.saturating_add(hunk.before.end as usize)
-                        .saturating_sub(hunk.after.end as usize),
-                );
-            }
-            if let Some(peer_line) = peer_line.filter(|&line| line < peer.len_lines()) {
+            if let Some(peer_line) = peer_line_for(diff_handle, line).filter(|&l| l < peer.len_lines()) {
                 let deficit = line_height(peer, peer_line, peer_format, peer_annotations)
                     .saturating_sub(line_height(text, line, format, annotations));
                 if deficit > 0 {
@@ -282,25 +277,32 @@ impl VirtualRowPlanBuilder {
             if missing >= before_end {
                 continue;
             }
-            let emit_after = (hunk.after.end as usize).saturating_sub(1);
-            *padding.entry(emit_after).or_default() += if visible.contains(&emit_after) {
-                (missing..before_end)
-                    .map(|line| line_height(peer, line, peer_format, peer_annotations))
-                    .sum()
+            let raw_emit_after = (hunk.after.end as usize).saturating_sub(1);
+            let emit_after = if raw_emit_after < text.len_lines() {
+                helix_core::fold::fold_at(annotations.folds(), text.line_to_char(raw_emit_after))
+                    .map_or(raw_emit_after, |fold| fold.header_line(text.slice(..)))
             } else {
-                let hidden: usize = peer_annotations
-                    .folds()
-                    .iter()
-                    .map(|fold| {
-                        let lines = fold.lines(peer.slice(..));
-                        lines
-                            .end
-                            .min(before_end)
-                            .saturating_sub(lines.start.max(missing))
-                    })
-                    .sum();
-                (before_end - missing).saturating_sub(hidden)
+                raw_emit_after
             };
+            *padding.entry(emit_after).or_default() +=
+                if visible.contains(&emit_after) || visible.contains(&raw_emit_after) {
+                    (missing..before_end)
+                        .map(|line| line_height(peer, line, peer_format, peer_annotations))
+                        .sum()
+                } else {
+                    let hidden: usize = peer_annotations
+                        .folds()
+                        .iter()
+                        .map(|fold| {
+                            let lines = fold.lines(peer.slice(..));
+                            lines
+                                .end
+                                .min(before_end)
+                                .saturating_sub(lines.start.max(missing))
+                        })
+                        .sum();
+                    (before_end - missing).saturating_sub(hidden)
+                };
         }
 
         for (line, rows) in padding {
@@ -384,6 +386,27 @@ impl LineAnnotation for VirtualRowLines {
     }
 }
 
+fn peer_line_for(diff_handle: &DiffHandle, line: usize) -> Option<usize> {
+    let diff = diff_handle.load();
+    let mut peer_line = Some(line);
+    for index in 0..diff.len() {
+        let hunk = diff.nth_hunk(index);
+        if line < hunk.after.start as usize {
+            break;
+        }
+        if line < hunk.after.end as usize {
+            let offset = line - hunk.after.start as usize;
+            return (offset < hunk.before.len() as usize)
+                .then_some(hunk.before.start as usize + offset);
+        }
+        peer_line = Some(
+            line.saturating_add(hunk.before.end as usize)
+                .saturating_sub(hunk.after.end as usize),
+        );
+    }
+    peer_line
+}
+
 fn line_height(
     text: &Rope,
     line: usize,
@@ -450,6 +473,64 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[tokio::test]
+    async fn fold_in_one_split_diff_pane_adds_alignment_spacers_on_header() {
+        use helix_core::doc_formatter::TextFormat;
+        use helix_core::fold::Fold;
+        use helix_core::text_annotations::TextAnnotations;
+        use helix_core::Rope;
+
+        let base = Rope::from("L1_old\nL2\nL3\nL4\nL5\n");
+        let work = Rope::from("L1_new\nL2\nL3\nL4\nL5\n");
+        let diff_handle = settled_diff(&base, &work).await;
+        let format = TextFormat::default();
+
+        // Fold lines 1..=2 (header = line 0, hiding L2 and L3) on the working side only.
+        let work_folds = vec![Fold::new(work.slice(..), 0, 2).unwrap()];
+        let mut work_ann = TextAnnotations::default();
+        work_ann.set_folds(&work_folds);
+        let base_ann = TextAnnotations::default();
+
+        let mut builder = VirtualRowPlanBuilder::new();
+        builder.add_wrapped_diff_spacers(
+            &diff_handle,
+            &work,
+            &format,
+            &format,
+            0..work.len_lines(),
+            &work_ann,
+            &base_ann,
+        );
+        builder.retain_visible_rows(&work, &work_folds);
+        let plan = builder.build();
+        assert_eq!(
+            plan.rows_at(0),
+            &[VirtualRow::Spacer, VirtualRow::Spacer],
+            "folding L2..=L3 in one pane should add 2 spacers under the fold header"
+        );
+
+        // When both panes fold the same lines, no spacers are needed.
+        let base_folds = vec![Fold::new(base.slice(..), 0, 2).unwrap()];
+        let mut both_base_ann = TextAnnotations::default();
+        both_base_ann.set_folds(&base_folds);
+        let mut builder = VirtualRowPlanBuilder::new();
+        builder.add_wrapped_diff_spacers(
+            &diff_handle,
+            &work,
+            &format,
+            &format,
+            0..work.len_lines(),
+            &work_ann,
+            &both_base_ann,
+        );
+        builder.retain_visible_rows(&work, &work_folds);
+        let plan = builder.build();
+        assert!(
+            plan.rows_at(0).is_empty(),
+            "matching folds in both panes should emit 0 spacers"
+        );
+    }
 
     #[test]
     fn regression_long_line_checkpoints_do_not_duplicate_virtual_rows() {

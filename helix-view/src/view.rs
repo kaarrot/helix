@@ -826,52 +826,59 @@ impl View {
         let mut builder = VirtualRowPlanBuilder::new();
 
         // Spacers: only a real two-pane diff needs its sides aligned.
-        if let Some(diff_state) = diff_views.get(&self.id).filter(|s| s.is_split()) {
-            let (other_doc_id, other_view_id) = if diff_state.is_base_view(self.id) {
-                (diff_state.working_doc_id, diff_state.working_view_id)
-            } else {
-                (diff_state.base_doc_id, diff_state.base_view_id)
-            };
-            if let (Some(diff_handle), Some(other_doc), Some(other_view)) = (
-                doc.diff_handle_for_view(self.id),
-                documents.get(&other_doc_id),
-                tree.try_get(other_view_id),
-            ) {
-                let format = doc.text_format(self.inner_width(doc), None);
-                let peer_format = other_doc.text_format(other_view.inner_width(other_doc), None);
-                if format.soft_wrap
-                    || peer_format.soft_wrap
-                    || !doc.folds(self.id).is_empty()
-                    || !other_doc.folds(other_view_id).is_empty()
-                {
-                    // Only measure lines that can appear in this viewport.
-                    // Counting the whole file on every render makes wrapped
-                    // large diffs slow. Include the document lines hidden by
-                    // folds so visible lines below them are measured too.
-                    let text = doc.text();
-                    let offset = doc.view_offset(self.id);
-                    let first = text
-                        .char_to_line(offset.anchor.min(text.len_chars()))
-                        .saturating_sub(1);
-                    let end = first
-                        .saturating_add(offset.vertical_offset)
-                        .saturating_add(self.estimate_doc_lines_in_view(doc))
-                        .saturating_add(3)
-                        .min(text.len_lines());
-                    builder.add_wrapped_diff_spacers(
-                        diff_handle,
-                        text,
-                        &format,
-                        &peer_format,
-                        first..end,
-                        &self.text_annotations(doc, None),
-                        &other_view.text_annotations(other_doc, None),
-                    );
+        let split_peer = diff_views
+            .get(&self.id)
+            .filter(|s| s.is_split())
+            .and_then(|diff_state| {
+                let (other_doc_id, other_view_id) = if diff_state.is_base_view(self.id) {
+                    (diff_state.working_doc_id, diff_state.working_view_id)
                 } else {
-                    builder.add_diff_spacers(diff_handle);
-                }
+                    (diff_state.base_doc_id, diff_state.base_view_id)
+                };
+                Some((
+                    doc.diff_handle_for_view(self.id)?,
+                    documents.get(&other_doc_id)?,
+                    tree.try_get(other_view_id)?,
+                ))
+            });
+
+        if let Some((diff_handle, other_doc, other_view)) = split_peer {
+            let format = doc.text_format(self.inner_width(doc), None);
+            let peer_format = other_doc.text_format(other_view.inner_width(other_doc), None);
+            if format.soft_wrap
+                || peer_format.soft_wrap
+                || !doc.folds(self.id).is_empty()
+                || !other_doc.folds(other_view.id).is_empty()
+            {
+                // Only measure lines that can appear in this viewport.
+                // Counting the whole file on every render makes wrapped
+                // large diffs slow. Include the document lines hidden by
+                // folds so visible lines below them are measured too.
+                let text = doc.text();
+                let offset = doc.view_offset(self.id);
+                let first = text
+                    .char_to_line(offset.anchor.min(text.len_chars()))
+                    .saturating_sub(1);
+                let end = first
+                    .saturating_add(offset.vertical_offset)
+                    .saturating_add(self.estimate_doc_lines_in_view(doc))
+                    .saturating_add(3)
+                    .min(text.len_lines());
+                builder.add_wrapped_diff_spacers(
+                    diff_handle,
+                    text,
+                    &format,
+                    &peer_format,
+                    first..end,
+                    &self.text_annotations(doc, None),
+                    &other_view.text_annotations(other_doc, None),
+                );
+            } else {
+                builder.add_diff_spacers(diff_handle);
             }
         }
+
+        let mut own_review_counts = std::collections::BTreeMap::<usize, usize>::new();
 
         // Space for an open input, even where no thread exists yet, so the
         // code below moves aside for it rather than being covered by it.
@@ -879,8 +886,10 @@ impl View {
             (&reviews.composing, self.review_identity(doc, diff_views))
         {
             if composing.file == file && composing.rev == rev {
+                let line = composing.line as usize;
+                *own_review_counts.entry(line).or_default() += composing.rows;
                 builder.add_comment_rows(
-                    composing.line as usize,
+                    line,
                     vec![crate::annotations::rows::VirtualRow::Composing; composing.rows],
                 );
             }
@@ -911,27 +920,144 @@ impl View {
                     if reviews
                         .composing
                         .as_ref()
-                        .is_some_and(|composing| composing.line as usize == line && !composing.peek)
+                        .is_some_and(|composing| {
+                            composing.file == file
+                                && composing.rev == rev
+                                && composing.line as usize == line
+                                && !composing.peek
+                        })
                     {
                         continue;
                     }
-                    builder.add_comment_rows(
-                        line,
-                        crate::review::render_comment_rows(
+                    let rows = crate::review::render_comment_rows(
+                        thread,
+                        width,
+                        spinner,
+                        if reviews.focused == Some(thread.id) && line == cursor_line {
+                            crate::annotations::rows::Attention::Focused
+                        } else if line == cursor_line {
+                            crate::annotations::rows::Attention::UnderCursor
+                        } else {
+                            crate::annotations::rows::Attention::Idle
+                        },
+                        max_body_rows,
+                        &mut layout_agent,
+                    );
+                    *own_review_counts.entry(line).or_default() += rows.len();
+                    builder.add_comment_rows(line, rows);
+                }
+            }
+        }
+
+        // Mirror the opposite pane's review boxes and open composer as Spacer
+        // rows so side-by-side code lines below them stay aligned.
+        if let Some((diff_handle, other_doc, other_view)) = split_peer {
+            if let Some((other_file, other_rev)) = other_view.review_identity(other_doc, diff_views)
+            {
+                let other_text = other_doc.text();
+                let other_folds = other_doc.folds(other_view.id);
+                let mut peer_review_counts = std::collections::BTreeMap::<usize, usize>::new();
+
+                if let Some(composing) = &reviews.composing {
+                    if composing.file == other_file && composing.rev == other_rev {
+                        let line = composing.line as usize;
+                        if line < other_text.len_lines()
+                            && helix_core::fold::fold_at(other_folds, other_text.line_to_char(line))
+                                .is_none()
+                        {
+                            *peer_review_counts.entry(line).or_default() += composing.rows;
+                        }
+                    }
+                }
+
+                if !reviews.is_empty() && !reviews.hidden {
+                    let other_width = other_view.inner_width(other_doc) as usize;
+                    let other_cursor_line = other_doc
+                        .selections()
+                        .get(&other_view.id)
+                        .map(|s| s.primary().cursor_line(other_text.slice(..)))
+                        .unwrap_or(0);
+                    for thread in reviews.for_snapshot(&other_file, &other_rev) {
+                        let line = thread.line_in(&other_doc.review_anchors, other_text);
+                        if line >= other_text.len_lines()
+                            || helix_core::fold::fold_at(other_folds, other_text.line_to_char(line))
+                                .is_some()
+                        {
+                            continue;
+                        }
+                        if reviews.composing.as_ref().is_some_and(|composing| {
+                            composing.file == other_file
+                                && composing.rev == other_rev
+                                && composing.line as usize == line
+                                && !composing.peek
+                        }) {
+                            continue;
+                        }
+                        let row_count = crate::review::render_comment_rows(
                             thread,
-                            width,
+                            other_width,
                             spinner,
-                            if reviews.focused == Some(thread.id) && line == cursor_line {
+                            if reviews.focused == Some(thread.id) && line == other_cursor_line {
                                 crate::annotations::rows::Attention::Focused
-                            } else if line == cursor_line {
+                            } else if line == other_cursor_line {
                                 crate::annotations::rows::Attention::UnderCursor
                             } else {
                                 crate::annotations::rows::Attention::Idle
                             },
-                            max_body_rows,
+                            usize::MAX,
                             &mut layout_agent,
-                        ),
-                    );
+                        )
+                        .len();
+                        *peer_review_counts.entry(line).or_default() += row_count;
+                    }
+                }
+
+                if !peer_review_counts.is_empty() {
+                    let self_text = doc.text();
+                    let self_folds = doc.folds(self.id);
+                    let mut paired_peer = std::collections::BTreeMap::<usize, usize>::new();
+                    let mut unpaired_peer = std::collections::BTreeMap::<usize, usize>::new();
+
+                    for (other_line, count) in peer_review_counts {
+                        match map_peer_line_to_self(diff_handle, other_line, self_text.len_lines()) {
+                            PeerLineTarget::Paired(self_line) => {
+                                if let Some(fold) = helix_core::fold::fold_at(
+                                    self_folds,
+                                    self_text.line_to_char(self_line),
+                                ) {
+                                    let header = fold.header_line(self_text.slice(..));
+                                    *unpaired_peer.entry(header).or_default() += count;
+                                } else {
+                                    *paired_peer.entry(self_line).or_default() += count;
+                                }
+                            }
+                            PeerLineTarget::Unpaired(emit_after) => {
+                                let target = helix_core::fold::fold_at(
+                                    self_folds,
+                                    self_text.line_to_char(emit_after),
+                                )
+                                .map_or(emit_after, |fold| fold.header_line(self_text.slice(..)));
+                                *unpaired_peer.entry(target).or_default() += count;
+                            }
+                        }
+                    }
+
+                    for (self_line, peer_rows) in paired_peer {
+                        let own_rows = own_review_counts.get(&self_line).copied().unwrap_or(0);
+                        let deficit = peer_rows.saturating_sub(own_rows);
+                        if deficit > 0 {
+                            builder.add_comment_rows(
+                                self_line,
+                                vec![crate::annotations::rows::VirtualRow::Spacer; deficit],
+                            );
+                        }
+                    }
+                    for (self_line, peer_rows) in unpaired_peer {
+                        builder.add_comment_rows(
+                            self_line,
+                            vec![crate::annotations::rows::VirtualRow::Spacer; peer_rows],
+                        );
+                    }
                 }
             }
         }
@@ -940,6 +1066,41 @@ impl View {
         let plan = builder.build();
         (!plan.is_empty()).then(|| std::rc::Rc::new(plan))
     }
+}
+
+enum PeerLineTarget {
+    Paired(usize),
+    Unpaired(usize),
+}
+
+fn map_peer_line_to_self(
+    diff_handle: &helix_vcs::DiffHandle,
+    peer_line: usize,
+    self_len_lines: usize,
+) -> PeerLineTarget {
+    let diff = diff_handle.load();
+    let max_line = self_len_lines.saturating_sub(1);
+    let mut mapped = peer_line;
+    for index in 0..diff.len() {
+        let hunk = diff.nth_hunk(index);
+        if peer_line < hunk.before.start as usize {
+            break;
+        }
+        if peer_line < hunk.before.end as usize {
+            let offset = peer_line - hunk.before.start as usize;
+            return if offset < hunk.after.len() as usize {
+                PeerLineTarget::Paired((hunk.after.start as usize + offset).min(max_line))
+            } else if hunk.after.is_empty() {
+                PeerLineTarget::Unpaired((hunk.after.start as usize).saturating_sub(1).min(max_line))
+            } else {
+                PeerLineTarget::Unpaired((hunk.after.end as usize).saturating_sub(1).min(max_line))
+            };
+        }
+        mapped = peer_line
+            .saturating_add(hunk.after.end as usize)
+            .saturating_sub(hunk.before.end as usize);
+    }
+    PeerLineTarget::Paired(mapped.min(max_line))
 }
 
 /// Path a diff pane keys review threads on.

@@ -587,11 +587,112 @@ async fn insert_triple_same_pairs() -> anyhow::Result<()> {
 async fn insert_triple_then_skip_closers() -> anyhow::Result<()> {
     for pair in matching_pairs() {
         let o = pair.0;
-        // """|""" + "  =>  """"""|
+        // Empty triple: typing all 6 delimiters skips one closer at a time => """"""|
         test((
             format!("#[{}|]#", LINE_END),
-            format!("i{o}{o}{o}{o}"),
+            format!("i{o}{o}{o}{o}{o}{o}"),
             format!("{o}{o}{o}{o}{o}{o}#[|{eol}]#", o = o, eol = LINE_END),
+            LineFeedHandling::AsIs,
+        ))
+        .await?;
+
+        // Nonempty triple: typing closing delimiters skips one at a time => """foo"""|
+        test((
+            format!("#[{}|]#", LINE_END),
+            format!("i{o}{o}{o}foo{o}{o}{o}"),
+            format!("{o}{o}{o}foo{o}{o}{o}#[|{eol}]#", o = o, eol = LINE_END),
+            LineFeedHandling::AsIs,
+        ))
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_triple_same_pairs() -> anyhow::Result<()> {
+    for pair in matching_pairs() {
+        let o = pair.0;
+        // Forward selection via `a` (append mode)
+        test((
+            format!("x =#[ |]#{eol}", eol = LINE_END),
+            format!("a{o}{o}{o}foo"),
+            format!("x =#[ {o}{o}{o}foo{o}|]#{o}{o}{eol}", o = o, eol = LINE_END),
+            LineFeedHandling::AsIs,
+        ))
+        .await?;
+
+        // Forward selection via `A` (insert at line end)
+        test((
+            format!("#[x|]# = {eol}", eol = LINE_END),
+            format!("A{o}{o}{o}foo"),
+            format!("x = {o}{o}{o}foo#[{o}|]#{o}{o}{eol}", o = o, eol = LINE_END),
+            LineFeedHandling::AsIs,
+        ))
+        .await?;
+
+        // Append mode + 6 delimiters => 6 delimiters total
+        test((
+            format!("x =#[ |]#{eol}", eol = LINE_END),
+            format!("a{o}{o}{o}{o}{o}{o}"),
+            format!(
+                "x =#[ {o}{o}{o}{o}{o}{o}{eol}|]#",
+                o = o,
+                eol = LINE_END
+            ),
+            LineFeedHandling::AsIs,
+        ))
+        .await?;
+
+        // Append mode inside enclosing delimiters: foo() -> foo("""bar""")
+        test((
+            format!("foo#[ (|]#){eol}", eol = LINE_END),
+            format!("a{o}{o}{o}bar"),
+            format!(
+                "foo#[ ({o}{o}{o}bar{o}|]#{o}{o}){eol}",
+                o = o,
+                eol = LINE_END
+            ),
+            LineFeedHandling::AsIs,
+        ))
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_triple_multi_range() -> anyhow::Result<()> {
+    for pair in matching_pairs() {
+        let o = pair.0;
+        test((
+            format!(
+                "x =#[ |]#{eol}y =#( |)#{eol}z =#( |)#{eol}",
+                eol = LINE_END
+            ),
+            format!("a{o}{o}{o}ok"),
+            format!(
+                "x =#[ {o}{o}{o}ok{o}|]#{o}{o}{eol}y =#( {o}{o}{o}ok{o}|)#{o}{o}{eol}z =#( {o}{o}{o}ok{o}|)#{o}{o}{eol}",
+                o = o,
+                eol = LINE_END
+            ),
+            LineFeedHandling::AsIs,
+        ))
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_triple_crlf() -> anyhow::Result<()> {
+    for pair in matching_pairs() {
+        let o = pair.0;
+        // Backward single-grapheme cursor on CRLF must span only the first closer.
+        test((
+            "#[|\r\n]#".to_string(),
+            format!("i{o}{o}{o}"),
+            format!("{o}{o}{o}#[|{o}]#{o}{o}\r\n", o = o),
             LineFeedHandling::AsIs,
         ))
         .await?;

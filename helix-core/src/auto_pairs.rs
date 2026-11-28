@@ -158,13 +158,7 @@ fn exactly_n_before(doc: &Rope, cursor: usize, ch: char, n: usize) -> bool {
 }
 
 /// calculate what the resulting range should be for an auto pair insertion
-fn get_next_range(
-    doc: &Rope,
-    start_range: &Range,
-    offset: usize,
-    len_inserted: usize,
-    skip_graphemes: usize,
-) -> Range {
+fn get_next_range(doc: &Rope, start_range: &Range, offset: usize, len_inserted: usize) -> Range {
     // When the character under the cursor changes due to complete pair
     // insertion, we must look backward a grapheme and then add the length
     // of the insertion to put the resulting cursor in the right place, e.g.
@@ -192,11 +186,10 @@ fn get_next_range(
     let doc_slice = doc.slice(..);
     let single_grapheme = start_range.is_single_grapheme(doc_slice);
 
-    // just skip over graphemes
+    // just skip over a grapheme
     if len_inserted == 0 {
-        let n = skip_graphemes.max(1);
         let end_anchor = if single_grapheme {
-            graphemes::nth_next_grapheme_boundary(doc_slice, start_range.anchor, n) + offset
+            graphemes::next_grapheme_boundary(doc_slice, start_range.anchor) + offset
 
         // even for backward inserts with multiple grapheme selections,
         // we want the anchor to stay where it is so that the relative
@@ -209,7 +202,7 @@ fn get_next_range(
 
         return Range::new(
             end_anchor,
-            graphemes::nth_next_grapheme_boundary(doc_slice, start_range.head, n) + offset,
+            graphemes::next_grapheme_boundary(doc_slice, start_range.head) + offset,
         );
     }
 
@@ -231,7 +224,8 @@ fn get_next_range(
     } else {
         // We must have a forward cursor, which means we must move to the
         // other end of the grapheme to get to where the new characters
-        // are inserted, then move the head to where it should be
+        // are inserted, then move past the 1-char opener and onto the
+        // first closing delimiter (even when a triple inserts 3 closers).
         let prev_bound = graphemes::prev_grapheme_boundary(doc_slice, start_range.head);
         log::trace!(
             "prev_bound: {}, offset: {}, len_inserted: {}",
@@ -239,7 +233,7 @@ fn get_next_range(
             offset,
             len_inserted
         );
-        prev_bound + offset + len_inserted
+        prev_bound + offset + 2
     };
 
     let end_anchor = match (start_range.len(), start_range.direction()) {
@@ -253,7 +247,7 @@ fn get_next_range(
 
         (_, Direction::Forward) => {
             if single_grapheme {
-                graphemes::prev_grapheme_boundary(doc.slice(..), start_range.head) + 1
+                end_head - 1
 
             // if we are appending, the anchor stays where it is; only offset
             // for multiple range insertions
@@ -265,11 +259,9 @@ fn get_next_range(
         (_, Direction::Backward) => {
             if single_grapheme {
                 // if we're backward, then the head is at the first char
-                // of the typed char, so we need to add the length of
-                // the closing char
-                graphemes::prev_grapheme_boundary(doc.slice(..), start_range.anchor)
-                    + len_inserted
-                    + offset
+                // of the closing delimiter, so the single-grapheme cursor
+                // spans just that char (even when a triple inserts 3 closers).
+                end_head + 1
             } else {
                 // when we are inserting in front of a selection, we need to move
                 // the anchor over by however many characters were inserted overall
@@ -308,7 +300,7 @@ fn handle_open(doc: &Rope, selection: &Selection, pair: &Pair) -> Transaction {
             }
         };
 
-        let next_range = get_next_range(doc, start_range, offs, len_inserted, 0);
+        let next_range = get_next_range(doc, start_range, offs, len_inserted);
         end_ranges.push(next_range);
         offs += len_inserted;
 
@@ -328,11 +320,9 @@ fn handle_close(doc: &Rope, selection: &Selection, pair: &Pair) -> Transaction {
         let cursor = start_range.cursor(doc.slice(..));
         let next_char = doc.get_char(cursor);
         let mut len_inserted = 0;
-        let mut skip_graphemes = 0;
 
         let change = if next_char == Some(pair.close) {
             // return transaction that moves past close
-            skip_graphemes = 1;
             (cursor, cursor, None) // no-op
         } else {
             len_inserted = 1;
@@ -341,7 +331,7 @@ fn handle_close(doc: &Rope, selection: &Selection, pair: &Pair) -> Transaction {
             (cursor, cursor, Some(tendril))
         };
 
-        let next_range = get_next_range(doc, start_range, offs, len_inserted, skip_graphemes);
+        let next_range = get_next_range(doc, start_range, offs, len_inserted);
         end_ranges.push(next_range);
         offs += len_inserted;
 
@@ -355,10 +345,9 @@ fn handle_close(doc: &Rope, selection: &Selection, pair: &Pair) -> Transaction {
 
 /// Handle cases where open and close are the same character (`"`, `'`, `` ` ``).
 ///
-/// Follows CodeMirror's `closebrackets` `handleSame` for triples: typing a
-/// third quote after an empty auto-paired pair (`""|`) inserts the rest of a
-/// triple (`"""|"""`). Typing the closer inside that triple skips all three
-/// auto-inserted closers.
+/// Typing a third same-char delimiter after an empty auto-paired pair (`""|`)
+/// inserts the rest of a triple (`"""|"""`). Typing the closer skips one
+/// closing delimiter at a time consistently for both empty and nonempty triples.
 fn handle_same(doc: &Rope, selection: &Selection, pair: &Pair) -> Transaction {
     let mut end_ranges = SmallVec::with_capacity(selection.len());
 
@@ -367,18 +356,12 @@ fn handle_same(doc: &Rope, selection: &Selection, pair: &Pair) -> Transaction {
     let transaction = Transaction::change_by_selection(doc, selection, |start_range| {
         let cursor = start_range.cursor(doc.slice(..));
         let mut len_inserted = 0;
-        let mut skip_graphemes = 0;
         let next_char = doc.get_char(cursor);
         let ch = pair.open;
 
         let change = if next_char == Some(ch) {
-            // Skip one closer, or all three when inside `"""|"""`.
-            skip_graphemes = if exactly_n_before(doc, cursor, ch, 3) && chars_eq(doc, cursor, ch, 3)
-            {
-                3
-            } else {
-                1
-            };
+            // Skip one closing delimiter at a time so both empty (`""""""`)
+            // and nonempty (`"""foo"""`) triples skip consistently.
             (cursor, cursor, None) // no-op
         } else if exactly_n_before(doc, cursor, ch, 2) && Pair::next_is_not_alpha(doc, start_range)
         {
@@ -400,7 +383,7 @@ fn handle_same(doc: &Rope, selection: &Selection, pair: &Pair) -> Transaction {
             (cursor, cursor, Some(pair_str))
         };
 
-        let next_range = get_next_range(doc, start_range, offs, len_inserted, skip_graphemes);
+        let next_range = get_next_range(doc, start_range, offs, len_inserted);
         end_ranges.push(next_range);
         offs += len_inserted;
 

@@ -80,12 +80,22 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
     // Left side of the status line.
 
     let config = context.editor.config();
+    let mut reserved_spans = 0;
 
     for element_id in &config.statusline.left {
         let render = get_render_function(*element_id);
         (render)(context, |context, span| {
             append(&mut context.parts.left, span, base_style)
         });
+
+        // The mode and the spinner stay visible however narrow the statusline
+        // gets; the elements after them give up their columns first.
+        if matches!(
+            element_id,
+            StatusLineElementID::Mode | StatusLineElementID::Spinner
+        ) {
+            reserved_spans = context.parts.left.0.len();
+        }
     }
 
     // Right side of the status line.
@@ -109,25 +119,128 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
     // Width of the empty space between the left and center area and between the center and right area.
     let spacing = 1u16;
 
-    let left_width = context.parts.left.width().min(viewport.width as usize) as u16;
-    let right_width = context.parts.right.width().min(viewport.width as usize) as u16;
+    let right_reserved_width = context.parts.right.width().min(viewport.width as usize) as u16;
+    let left_overflow = if suggestions_taking_over(context) {
+        LeftSectionOverflow::PreserveStart
+    } else {
+        LeftSectionOverflow::PreserveEnd
+    };
+
+    if height > 1 {
+        paint_completion_chips(context, viewport, surface, base_style);
+    }
+
+    let (reserved_width, left_width) = render_left_section(
+        surface,
+        viewport,
+        text_y,
+        &context.parts.left,
+        reserved_spans,
+        right_reserved_width,
+        left_overflow,
+    );
+
+    let (right_x, right_width) = right_section(
+        viewport.width,
+        right_reserved_width,
+        reserved_width,
+    );
+
     let edge_width = left_width.max(right_width);
     let center_max_width = viewport
         .width
         .saturating_sub(edge_width.saturating_mul(2).saturating_add(2 * spacing));
     let center_width = center_max_width.min(context.parts.center.width() as u16);
     let center_start = viewport.x + viewport.width / 2 - center_width / 2;
-    let right_start = viewport.x + viewport.width.saturating_sub(right_width);
 
-    if height > 1 {
-        paint_completion_chips(context, viewport, surface, base_style);
-    }
-
-    surface.set_spans(viewport.x, text_y, &context.parts.left, left_width);
-
-    surface.set_spans(right_start, text_y, &context.parts.right, right_width);
+    surface.set_spans(
+        viewport.x + right_x,
+        text_y,
+        &context.parts.right,
+        right_width,
+    );
 
     surface.set_spans(center_start, text_y, &context.parts.center, center_width);
+}
+
+/// Draws the left section and returns `(reserved_width, rendered_width)`, where
+/// `reserved_width` is the columns claimed by leading mode/spinner spans.
+fn render_left_section(
+    surface: &mut Surface,
+    viewport: Rect,
+    y: u16,
+    left: &Spans<'_>,
+    reserved_spans: usize,
+    right_reserved_width: u16,
+    overflow: LeftSectionOverflow,
+) -> (u16, u16) {
+    let reserved_width = (left.0[..reserved_spans]
+        .iter()
+        .map(|span| span.content.width())
+        .sum::<usize>() as u16)
+        .min(viewport.width);
+
+    // The reserved columns are never given up, however little room is left over
+    // for the section as a whole.
+    let left_max_width = left_available_width(viewport, right_reserved_width).max(reserved_width);
+    let content_width = left.width().min(u16::MAX as usize) as u16;
+
+    if content_width <= left_max_width {
+        surface.set_spans(viewport.x, y, left, left_max_width);
+        return (reserved_width, content_width);
+    }
+
+    // Too narrow for the whole section: keep the reserved spans and truncate
+    // only what follows them. Truncating the section as one would drop either
+    // the mode and spinner (`PreserveEnd`) or the file name (`PreserveStart`).
+    let reserved = Spans(left.0[..reserved_spans].to_vec());
+    surface.set_spans(viewport.x, y, &reserved, reserved_width);
+
+    let rest = Spans(left.0[reserved_spans..].to_vec());
+    let rest_x = viewport.x + reserved_width;
+    let rest_width = left_max_width.saturating_sub(reserved_width);
+
+    match overflow {
+        LeftSectionOverflow::PreserveStart => {
+            surface.set_spans(rest_x, y, &rest, rest_width);
+        }
+        LeftSectionOverflow::PreserveEnd => {
+            surface.set_spans_truncated(rest_x, y, &rest, rest_width);
+        }
+    }
+
+    (reserved_width, left_max_width)
+}
+
+/// Where the right section starts and how many columns it may use.
+///
+/// It is right-aligned, but on a statusline too narrow to hold both sections it
+/// would start left of `reserved` and paint over what is already there — at
+/// phone width that means the diagnostics and position cover the mode and the
+/// spinner, so a running command shows no activity at all. Keep it out of the
+/// reserved columns and let it lose its own tail instead.
+fn right_section(viewport_width: u16, right_width: u16, reserved: u16) -> (u16, u16) {
+    let x = viewport_width
+        .saturating_sub(right_width)
+        .max(reserved.min(viewport_width));
+
+    (x, viewport_width.saturating_sub(x))
+}
+
+#[derive(Clone, Copy)]
+enum LeftSectionOverflow {
+    PreserveStart,
+    PreserveEnd,
+}
+
+fn left_available_width(viewport: Rect, right_reserved_width: u16) -> u16 {
+    if right_reserved_width == 0 {
+        viewport.width
+    } else {
+        viewport
+            .width
+            .saturating_sub(right_reserved_width.saturating_add(1))
+    }
 }
 
 pub fn completion_suggestion_index_at(
@@ -168,6 +281,11 @@ pub fn completion_suggestion_index_at(
         .width
         .saturating_sub(edge_width.saturating_mul(2).saturating_add(2 * spacing));
     let center_width = center_max_width.min(center.width.min(u16::MAX as usize) as u16);
+    let left_visible_width = if suggestions_taking_over(context) {
+        left_width.min(left_available_width(viewport, right_width))
+    } else {
+        left_width
+    };
 
     let center_start = viewport.x + viewport.width / 2 - center_width / 2;
     let right_start = viewport.x + viewport.width.saturating_sub(right_width);
@@ -176,7 +294,9 @@ pub fn completion_suggestion_index_at(
         .or_else(|| {
             hit_test_completion_suggestion(&right, right_start, right_width, viewport, column)
         })
-        .or_else(|| hit_test_completion_suggestion(&left, viewport.x, left_width, viewport, column))
+        .or_else(|| {
+            hit_test_completion_suggestion(&left, viewport.x, left_visible_width, viewport, column)
+        })
 }
 
 #[derive(Default)]
@@ -277,6 +397,11 @@ fn paint_completion_chips(
         .width
         .saturating_sub(edge_width.saturating_mul(2).saturating_add(2 * spacing));
     let center_width = center_max_width.min(center.width.min(u16::MAX as usize) as u16);
+    let left_visible_width = if suggestions_taking_over(context) {
+        left_width.min(left_available_width(viewport, right_width))
+    } else {
+        left_width
+    };
 
     let center_start = viewport.x + viewport.width / 2 - center_width / 2;
     let right_start = viewport.x + viewport.width.saturating_sub(right_width);
@@ -297,7 +422,14 @@ fn paint_completion_chips(
         surface,
         base_style,
     );
-    paint_section_chips(&left, viewport.x, left_width, viewport, surface, base_style);
+    paint_section_chips(
+        &left,
+        viewport.x,
+        left_visible_width,
+        viewport,
+        surface,
+        base_style,
+    );
 }
 
 fn paint_section_chips(
@@ -1459,6 +1591,54 @@ mod tests {
         assert!(
             DOTS.iter().any(|glyph| running.contains(glyph)),
             "statusline spinner should fall back to insert-stream-output: {running:?}"
+        );
+    }
+
+    #[test]
+    fn long_left_section_is_truncated_from_the_left() {
+        let mut harness = TestHarness::new();
+        harness.editor.mode = Mode::Normal;
+        harness.set_statusline_left(vec![
+            StatusLineElement::Mode,
+            StatusLineElement::Spinner,
+            StatusLineElement::FileName,
+        ]);
+        {
+            let (_, doc) = current!(harness.editor);
+            doc.set_path(Some(Path::new(
+                "very/long/nested/directory/structure/important_module.rs",
+            )));
+        }
+
+        let rows = render_statusline(&harness.editor, None, 44);
+        let line = text_row(&rows);
+        assert!(
+            line.starts_with(" NOR "),
+            "mode indicator should stay reserved on the left: {line:?}"
+        );
+        assert!(
+            line.contains("…"),
+            "overflowing path should be left-truncated with an ellipsis: {line:?}"
+        );
+        assert!(
+            line.contains("important_module.rs"),
+            "filename tail should remain visible: {line:?}"
+        );
+        assert!(
+            line.contains("1:1") && line.contains("1 sel"),
+            "right statusline section should remain intact: {line:?}"
+        );
+
+        // Also verify truncation reaches the right edge safely when right is empty.
+        let mut config = (*harness.app_config.load_full()).clone();
+        config.editor.statusline.right.clear();
+        harness.app_config.store(Arc::new(config));
+
+        let rows = render_statusline(&harness.editor, None, 30);
+        let line = text_row(&rows);
+        assert!(
+            line.starts_with(" NOR ") && line.contains("…") && line.ends_with("important_module.rs"),
+            "empty right section should still left-truncate safely: {line:?}"
         );
     }
 }

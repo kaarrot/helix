@@ -513,16 +513,20 @@ impl Buffer {
 
         let mut x_offset = x as usize;
         let max_offset = min(self.area.right(), width.saturating_add(x));
+        let avail_width = (max_offset - x) as usize;
+        if avail_width == 0 {
+            return (x, y);
+        }
         let mut start_index = self.index_of(x, y);
-        let mut index = self.index_of(max_offset, y);
+        let mut index = start_index + avail_width;
 
         let content_width = spans.width();
-        let truncated = content_width > width as usize;
+        let truncated = content_width > avail_width;
         if truncated {
             self.content[start_index].set_symbol("…");
             start_index += 1;
         } else {
-            index -= width as usize - content_width;
+            index -= avail_width - content_width;
         }
         for span in spans.0.iter().rev() {
             for s in span.content.graphemes(true).rev() {

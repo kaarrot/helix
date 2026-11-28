@@ -61,6 +61,14 @@ pub const DEFAULT_LANGUAGE_NAME: &str = "text";
 
 pub const SCRATCH_BUFFER_NAME: &str = "[scratch]";
 
+/// Result of comparing a document's file on disk against its last loaded/saved state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalFileChange {
+    Unchanged,
+    Modified,
+    Deleted,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Mode {
     Normal = 0,
@@ -203,6 +211,8 @@ pub struct Document {
     // Last time we wrote to the file. This will carry the time the file was last opened if there
     // were no saves.
     last_saved_time: SystemTime,
+    /// Whether the document's path existed on disk when last loaded or saved.
+    last_saved_exists: bool,
 
     last_saved_revision: usize,
     version: i32, // should be usize?
@@ -754,6 +764,7 @@ impl Document {
             history: Cell::new(History::default()),
             savepoints: Vec::new(),
             last_saved_time: SystemTime::now(),
+            last_saved_exists: false,
             last_saved_revision: 0,
             modified_since_accessed: false,
             language_servers: HashMap::new(),
@@ -1035,6 +1046,8 @@ impl Document {
 
         let encoding_with_bom_info = (self.encoding, self.has_bom);
         let last_saved_time = self.last_saved_time;
+        let last_saved_exists = self.last_saved_exists;
+        let is_same_path = self.path.as_deref() == Some(path.as_path());
 
         // We encode the file according to the `Document`'s encoding.
         let future = async move {
@@ -1052,12 +1065,27 @@ impl Document {
 
             // Protect against overwriting changes made externally
             if !force {
-                if let Ok(metadata) = fs::metadata(&path).await {
-                    if let Ok(mtime) = metadata.modified() {
-                        if last_saved_time < mtime {
-                            bail!("file modified by an external process, use :w! to overwrite");
+                match fs::metadata(&path).await {
+                    Ok(metadata) => {
+                        if let Ok(mtime) = metadata.modified() {
+                            let externally_modified = if is_same_path {
+                                !last_saved_exists || mtime != last_saved_time
+                            } else {
+                                last_saved_time < mtime
+                            };
+                            if externally_modified {
+                                bail!("file modified by an external process, use :w! to overwrite");
+                            }
                         }
                     }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::NotFound
+                            && is_same_path
+                            && last_saved_exists =>
+                    {
+                        bail!("file was deleted by an external process, use :w! to recreate");
+                    }
+                    Err(_) => {}
                 }
             }
             let write_path = tokio::fs::read_link(&path)
@@ -1233,49 +1261,71 @@ impl Document {
     }
 
     pub fn pickup_last_saved_time(&mut self) {
-        self.last_saved_time = match self.path() {
+        let (time, exists) = match self.path() {
             Some(path) => match path.metadata() {
                 Ok(metadata) => match metadata.modified() {
-                    Ok(mtime) => mtime,
+                    Ok(mtime) => (mtime, true),
                     Err(err) => {
                         log::debug!("Could not fetch file system's mtime, falling back to current system time: {}", err);
-                        SystemTime::now()
+                        (SystemTime::now(), true)
                     }
                 },
                 Err(err) => {
                     log::debug!("Could not fetch file system's mtime, falling back to current system time: {}", err);
-                    SystemTime::now()
+                    (SystemTime::now(), false)
                 }
             },
-            None => SystemTime::now(),
+            None => (SystemTime::now(), false),
         };
+        self.last_saved_time = time;
+        self.last_saved_exists = exists;
     }
 
-    /// Returns whether the document's path points to a regular file that was modified after
-    /// the document was last opened or saved.
-    pub fn has_newer_file_on_disk(&self) -> io::Result<bool> {
+    /// Checks whether the document's file on disk changed externally (modified
+    /// with a different mtime — including older-mtime backup restores — or
+    /// deleted after previously existing).
+    pub fn external_file_change(&self) -> io::Result<ExternalFileChange> {
         // A revision's snapshot never changes, and its cache file is written
         // after it loads, so it would always look newer.
         if self.is_virtual_base {
-            return Ok(false);
+            return Ok(ExternalFileChange::Unchanged);
         }
         let Some(path) = self.path() else {
-            return Ok(false);
+            return Ok(ExternalFileChange::Unchanged);
         };
 
         let metadata = match path.metadata() {
             Ok(metadata) => metadata,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(if self.last_saved_exists {
+                    ExternalFileChange::Deleted
+                } else {
+                    ExternalFileChange::Unchanged
+                });
+            }
             Err(err) => return Err(err),
         };
 
         if !metadata.is_file() {
-            return Ok(false);
+            return Ok(ExternalFileChange::Unchanged);
         }
 
-        metadata
-            .modified()
-            .map(|mtime| mtime > self.last_saved_time)
+        metadata.modified().map(|mtime| {
+            if !self.last_saved_exists || mtime != self.last_saved_time {
+                ExternalFileChange::Modified
+            } else {
+                ExternalFileChange::Unchanged
+            }
+        })
+    }
+
+    /// Returns whether the document's path points to a regular file whose mtime
+    /// differs from when the document was last opened or saved.
+    pub fn has_newer_file_on_disk(&self) -> io::Result<bool> {
+        Ok(matches!(
+            self.external_file_change()?,
+            ExternalFileChange::Modified
+        ))
     }
 
     // Detect if the file is readonly and change the readonly field if necessary (unix only)
@@ -1872,6 +1922,7 @@ impl Document {
         );
         self.last_saved_revision = rev;
         self.last_saved_time = save_time;
+        self.last_saved_exists = true;
     }
 
     /// Get the document's latest saved revision.

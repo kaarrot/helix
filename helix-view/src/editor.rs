@@ -1750,6 +1750,11 @@ impl Editor {
                 language_server.text_document_did_close(doc.identifier());
             }
         }
+        // Sync and detach review anchors tied to the previous path so future
+        // edits on the new path do not overwrite the old file's thread lines.
+        self.sync_reviews_from_doc(doc_id);
+        let doc = doc_mut!(self, &doc_id);
+        doc.review_anchors.clear();
         // we need to clear the list of language servers here so that
         // refresh_doc_language/refresh_language_servers doesn't resend
         // text_document_did_close. Since we called `text_document_did_close`
@@ -1757,7 +1762,8 @@ impl Editor {
         doc.language_servers.clear();
         doc.set_path(Some(path));
         doc.detect_editor_config();
-        self.refresh_doc_language(doc_id)
+        self.refresh_doc_language(doc_id);
+        self.seed_review_anchors(doc_id);
     }
 
     pub fn refresh_doc_language(&mut self, doc_id: DocumentId) {

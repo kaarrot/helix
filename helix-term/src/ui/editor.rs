@@ -1159,9 +1159,14 @@ impl EditorView {
             return false;
         }
 
-        match doc!(cx.editor).has_newer_file_on_disk() {
-            Ok(true) => {}
-            Ok(false) => return false,
+        match doc!(cx.editor).external_file_change() {
+            Ok(helix_view::document::ExternalFileChange::Modified) => {}
+            Ok(helix_view::document::ExternalFileChange::Deleted) => {
+                cx.editor
+                    .set_warning("File was deleted on disk. Use :w! to recreate it.");
+                return true;
+            }
+            Ok(helix_view::document::ExternalFileChange::Unchanged) => return false,
             Err(err) => {
                 cx.editor
                     .set_error(format!("failed to check file for auto-reload: {err}"));
@@ -1176,7 +1181,12 @@ impl EditorView {
             return true;
         }
 
+        // Move review threads to the currently checked-out branch before the text
+        // changes, while anchors still match the previous branch's lines.
+        cx.editor.follow_review_branch();
+
         let scrolloff = cx.editor.config().scrolloff;
+        let doc_id = doc!(cx.editor).id();
         let reload_result = {
             let (view, doc) = current!(cx.editor);
             doc.reload(view, &cx.editor.diff_providers).map(|()| {
@@ -1191,9 +1201,13 @@ impl EditorView {
                     .language_servers
                     .file_event_handler
                     .file_changed(path);
+                cx.editor.seed_review_anchors(doc_id);
                 true
             }
-            Ok(None) => true,
+            Ok(None) => {
+                cx.editor.seed_review_anchors(doc_id);
+                true
+            }
             Err(err) => {
                 cx.editor.set_error(format!("auto-reload failed: {err}"));
                 true

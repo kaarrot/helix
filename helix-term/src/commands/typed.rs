@@ -588,7 +588,13 @@ fn focused_file_revision(editor: &Editor) -> (Option<PathBuf>, Option<String>) {
         .document(view.doc)
         .and_then(|doc| doc.git_revision.clone())
     {
-        return (Some(revision.path), revision.commit);
+        return (
+            Some(revision.path),
+            revision
+                .exists_in_revision
+                .then_some(revision.commit)
+                .flatten(),
+        );
     }
 
     if let Some(state) = editor.diff.views.get(&view.id) {
@@ -2856,14 +2862,13 @@ pub(super) fn revert_diff_changes(editor: &mut Editor) -> anyhow::Result<usize> 
             .is_some_and(|state| state.stale),
         "Comparison is stale; use :diff-refresh before reverting changes"
     );
-    let scrolloff = editor.config().scrolloff;
-
     let (view, doc) = current!(editor);
+    let view_id = view.id;
     anyhow::ensure!(
         !doc.is_virtual_base,
         "Cannot revert changes in a read-only revision"
     );
-    let Some(handle) = doc.diff_handle_for_view(view.id) else {
+    let Some(handle) = doc.diff_handle_for_view(view_id) else {
         bail!("Diff is not available in the current buffer")
     };
 
@@ -2874,15 +2879,17 @@ pub(super) fn revert_diff_changes(editor: &mut Editor) -> anyhow::Result<usize> 
 
     let transaction = Transaction::change(
         doc.text(),
-        diff.hunks_intersecting_line_ranges(doc.selection(view.id).line_ranges(doc_text))
+        diff.hunks_intersecting_line_ranges(doc.selection(view_id).line_ranges(doc_text))
             .map(|hunk| {
                 changes += 1;
-                let start = diff_base.line_to_char(hunk.before.start as usize);
-                let end = diff_base.line_to_char(hunk.before.end as usize);
+                let base_lines = diff_base.len_lines();
+                let doc_lines = doc_text.len_lines();
+                let start = diff_base.line_to_char((hunk.before.start as usize).min(base_lines));
+                let end = diff_base.line_to_char((hunk.before.end as usize).min(base_lines));
                 let text: Tendril = diff_base.slice(start..end).chunks().collect();
                 (
-                    doc_text.line_to_char(hunk.after.start as usize),
-                    doc_text.line_to_char(hunk.after.end as usize),
+                    doc_text.line_to_char((hunk.after.start as usize).min(doc_lines)),
+                    doc_text.line_to_char((hunk.after.end as usize).min(doc_lines)),
                     (!text.is_empty()).then_some(text),
                 )
             }),
@@ -2892,9 +2899,9 @@ pub(super) fn revert_diff_changes(editor: &mut Editor) -> anyhow::Result<usize> 
     }
 
     drop(diff); // make borrow check happy
-    anyhow::ensure!(doc.apply(&transaction, view.id), "Cannot apply hunk revert");
+    anyhow::ensure!(doc.apply(&transaction, view_id), "Cannot apply hunk revert");
     doc.append_changes_to_history(view);
-    view.ensure_cursor_in_view(doc, scrolloff);
+    editor.ensure_cursor_in_view(view_id);
     Ok(changes)
 }
 

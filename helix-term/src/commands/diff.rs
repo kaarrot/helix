@@ -584,10 +584,10 @@ impl AcceptSide {
     }
     fn label(self) -> &'static str {
         match self {
-            AcceptSide::Ours => "HEAD",
-            AcceptSide::Theirs => "incoming",
-            AcceptSide::Both => "both",
-            AcceptSide::Base => "base",
+            AcceptSide::Ours => "HEAD version",
+            AcceptSide::Theirs => "incoming version",
+            AcceptSide::Both => "both versions",
+            AcceptSide::Base => "base version",
         }
     }
 }
@@ -622,7 +622,7 @@ fn merge_accept_and_next(cx: &mut Context, side: AcceptSide) {
     let version = cx.editor.document(doc_id).map(Document::version);
     merge_accept_impl(cx, side);
     if cx.editor.document(doc_id).map(Document::version) != version && !cx.editor.is_err() {
-        merge_jump_impl(cx, Direction::Forward);
+        merge_jump_impl(cx, Direction::Forward, true);
     }
 }
 
@@ -762,7 +762,8 @@ fn merge_accept_impl(cx: &mut Context, side: AcceptSide) {
             let tx = helix_core::Transaction::change(
                 doc.text(),
                 std::iter::once((prior.start_char, prior.end_char, Some(replacement.into()))),
-            );
+            )
+            .with_selection(helix_core::Selection::point(prior.start_char));
             if !doc.apply(&tx, target_view_id) {
                 cx.editor.set_error("Cannot apply resolution");
                 return;
@@ -782,8 +783,7 @@ fn merge_accept_impl(cx: &mut Context, side: AcceptSide) {
                 target_doc_id,
                 Some(new_resolution),
             );
-            cx.editor
-                .set_status(format!("Switched to {} version", side.label()));
+            cx.editor.set_status(format!("Switched to {}", side.label()));
             return;
         }
     }
@@ -842,7 +842,8 @@ fn merge_accept_impl(cx: &mut Context, side: AcceptSide) {
     let tx = helix_core::Transaction::change(
         text,
         std::iter::once((start_char, end_char, Some(replacement.into()))),
-    );
+    )
+    .with_selection(helix_core::Selection::point(start_char));
     if !doc.apply(&tx, target_view_id) {
         cx.editor.set_error("Cannot apply resolution");
         return;
@@ -862,8 +863,7 @@ fn merge_accept_impl(cx: &mut Context, side: AcceptSide) {
         target_doc_id,
         Some(new_resolution),
     );
-    cx.editor
-        .set_status(format!("Accepted {} version", side.label()));
+    cx.editor.set_status(format!("Accepted {}", side.label()));
 }
 
 /// Infer the base lines corresponding to `region` when conflict markers omit a
@@ -968,14 +968,31 @@ fn update_last_resolutions(
 }
 
 pub fn merge_next_conflict(cx: &mut Context) {
-    merge_jump_impl(cx, Direction::Forward);
+    let (view_id, doc_id) = merge_target(cx.editor);
+    let include_current = cx
+        .editor
+        .merge_state_for_view(view_id)
+        .and_then(|s| s.last_resolution.as_ref())
+        .is_some_and(|prior| {
+            prior.start_char == prior.end_char
+                && cx.editor.document(doc_id).is_some_and(|doc| {
+                    doc.selections().contains_key(&view_id)
+                        && prior.doc_version == doc.version()
+                        && prior.contains_cursor(
+                            doc.selection(view_id)
+                                .primary()
+                                .cursor(doc.text().slice(..)),
+                        )
+                })
+        });
+    merge_jump_impl(cx, Direction::Forward, include_current);
 }
 
 pub fn merge_prev_conflict(cx: &mut Context) {
-    merge_jump_impl(cx, Direction::Backward);
+    merge_jump_impl(cx, Direction::Backward, false);
 }
 
-fn merge_jump_impl(cx: &mut Context, direction: Direction) {
+fn merge_jump_impl(cx: &mut Context, direction: Direction, include_current: bool) {
     let (view_id, doc_id) = merge_target(cx.editor);
     if let Err(err) = cx.editor.ensure_merge_inputs_current(view_id) {
         cx.editor.set_error(format!("{err:#}"));
@@ -1013,7 +1030,13 @@ fn merge_jump_impl(cx: &mut Context, direction: Direction) {
     let target_start = match direction {
         Direction::Forward => conflicts
             .iter()
-            .find(|r| r.start_line > cursor_line)
+            .find(|r| {
+                if include_current {
+                    r.start_line >= cursor_line
+                } else {
+                    r.start_line > cursor_line
+                }
+            })
             .or_else(|| conflicts.first())
             .map(|r| r.start_line),
         Direction::Backward => conflicts

@@ -59,7 +59,11 @@ fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
 /// a theme does not define a diff surface colour of its own.
 pub(crate) fn blended_bg(theme: &Theme, delta: u8) -> Style {
     let Some((br, bg, bb)) = background_rgb(theme) else {
-        return Style::default().bg(Color::Gray);
+        return theme
+            .try_get("ui.cursorline.secondary")
+            .and_then(|s| s.bg)
+            .map(|bg| Style::default().bg(bg))
+            .unwrap_or_else(|| Style::default().bg(Color::Gray));
     };
     let (r, g, b) = if luminance((br, bg, bb)) < 128.0 {
         (
@@ -120,6 +124,7 @@ pub(crate) fn blended_surface(theme: &Theme, delta: u8, dim: bool) -> Style {
 /// row count always matches the reserved one.
 pub(super) struct VirtualRowDecoration {
     plan: Rc<VirtualRowPlan>,
+    pane_area: Rect,
     /// Where each comment row lands, written back as it is painted so the mouse
     /// can find out what it is over.
     hits: Rc<std::cell::RefCell<Vec<helix_view::review::BoxHit>>>,
@@ -143,6 +148,7 @@ pub(super) struct VirtualRowDecoration {
 impl VirtualRowDecoration {
     pub(super) fn new(
         plan: Rc<VirtualRowPlan>,
+        pane_area: Rect,
         theme: &Theme,
         view: helix_view::ViewId,
         hits: Rc<std::cell::RefCell<Vec<helix_view::review::BoxHit>>>,
@@ -157,6 +163,7 @@ impl VirtualRowDecoration {
         let role = |key: &str, fallback: Style| theme.try_get(key).unwrap_or(fallback);
         Self {
             plan,
+            pane_area,
             hits,
             view,
             focused_bg: theme
@@ -211,6 +218,21 @@ impl VirtualRowDecoration {
 }
 
 impl Decoration for VirtualRowDecoration {
+    fn render_leading_virt_lines(&mut self, renderer: &mut TextRenderer, row_offset: u16) -> usize {
+        let rows = self.plan.leading_spacers();
+        for i in 0..rows {
+            let y = row_offset + i as u16;
+            if y >= renderer.offset.row as u16 + renderer.viewport.height {
+                break;
+            }
+            renderer.set_style(
+                Rect::new(self.pane_area.x, y, self.pane_area.width, 1),
+                self.spacer,
+            );
+        }
+        rows
+    }
+
     fn render_virt_lines(
         &mut self,
         renderer: &mut TextRenderer,
@@ -237,7 +259,10 @@ impl Decoration for VirtualRowDecoration {
             };
             match row {
                 VirtualRow::Spacer => {
-                    renderer.set_style(Rect::new(viewport.x, y, viewport.width, 1), self.spacer);
+                    renderer.set_style(
+                        Rect::new(self.pane_area.x, y, self.pane_area.width, 1),
+                        self.spacer,
+                    );
                 }
                 // The open input draws over these; painting them keeps the code
                 // beneath from showing through while it is being typed into.

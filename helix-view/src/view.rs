@@ -9,12 +9,12 @@ use crate::{
 };
 
 use helix_core::{
-    char_idx_at_visual_offset,
+    char_idx_at_visual_block_offset, char_idx_at_visual_offset,
     doc_formatter::TextFormat,
     fold,
     text_annotations::TextAnnotations,
-    visual_offset_from_anchor, visual_offset_from_block, Position, RopeSlice, Selection,
-    Transaction,
+    view_offset_at_visual_offset, visual_offset_from_anchor, visual_offset_from_block, Position,
+    RopeSlice, Selection, Transaction,
     VisualOffsetError::{PosAfterMaxRow, PosBeforeAnchorRow},
 };
 
@@ -358,8 +358,14 @@ impl View {
             } else {
                 viewport.height as isize - scrolloff_bottom as isize - 1
             };
-            (offset.anchor, offset.vertical_offset) =
-                char_idx_at_visual_offset(doc_text, cursor, -v_off, 0, &text_fmt, &annotations);
+            (offset.anchor, offset.vertical_offset) = view_offset_at_visual_offset(
+                doc_text,
+                cursor,
+                -v_off,
+                &text_fmt,
+                &annotations,
+                false,
+            );
         }
 
         if text_fmt.soft_wrap {
@@ -496,7 +502,7 @@ impl View {
             pos,
             &text_fmt,
             &annotations,
-            viewport.height as usize,
+            viewport.height as usize + view_offset.vertical_offset,
         )
         .ok()?
         .0;
@@ -657,6 +663,28 @@ impl View {
 
         let text_row = row as usize + view_offset.vertical_offset;
         let text_col = column as usize + view_offset.horizontal_offset;
+
+        if view_offset.anchor == 0 {
+            annotations.reset_pos(0);
+            let leading = annotations.leading_virtual_lines(0);
+            if leading > 0 {
+                if text_row < leading {
+                    return (!ignore_virtual_text).then_some(0);
+                }
+                let (char_idx, virt_lines) = char_idx_at_visual_block_offset(
+                    text,
+                    0,
+                    text_row,
+                    text_col,
+                    &text_fmt,
+                    annotations,
+                );
+                if virt_lines != 0 && ignore_virtual_text {
+                    return None;
+                }
+                return Some(char_idx);
+            }
+        }
 
         let (char_idx, virt_lines) = char_idx_at_visual_offset(
             text,
@@ -874,7 +902,7 @@ impl View {
                     &other_view.text_annotations(other_doc, None),
                 );
             } else {
-                builder.add_diff_spacers(diff_handle);
+                builder.add_diff_spacers(diff_handle, doc.text());
             }
         }
 

@@ -383,12 +383,20 @@ impl<'t> DocumentFormatter<'t> {
         let pending_block_start = block_char_idx != line_start;
 
         annotations.reset_pos(block_char_idx);
+        let leading_rows = if block_line_idx == 0 && !pending_block_start {
+            annotations.leading_virtual_lines(0)
+        } else {
+            0
+        };
 
         DocumentFormatter {
             text_fmt,
             annotations,
             text,
-            visual_pos: Position { row: 0, col: 0 },
+            visual_pos: Position {
+                row: leading_rows,
+                col: 0,
+            },
             graphemes: text.slice(block_char_idx..).graphemes(),
             char_pos: block_char_idx,
             exhausted: false,

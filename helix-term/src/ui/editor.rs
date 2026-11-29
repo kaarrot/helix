@@ -170,6 +170,7 @@ impl EditorView {
         if let Some(plan) = &virtual_row_plan {
             decorations.add_decoration(diff::VirtualRowDecoration::new(
                 plan.clone(),
+                area,
                 theme,
                 view.id,
                 editor.diff.reviews.hits.clone(),

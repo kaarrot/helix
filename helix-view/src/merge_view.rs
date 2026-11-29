@@ -67,8 +67,15 @@ fn scan_conflicts_impl(text: &Rope, marker_size: Option<usize>) -> ConflictScan 
     let mut state = 0;
 
     for (i, line) in text.lines().enumerate() {
-        let s = line.to_string();
-        let s = s.trim_end_matches(['\n', '\r']);
+        let first_byte = line.bytes().next();
+        if !matches!(first_byte, Some(b'<' | b'|' | b'=' | b'>')) {
+            continue;
+        }
+        let cow: std::borrow::Cow<'_, str> = match line.as_str() {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => std::borrow::Cow::Owned(line.to_string()),
+        };
+        let s = cow.trim_end_matches(['\n', '\r']);
         let Some((kind, width)) = marker(s, marker_size) else {
             continue;
         };

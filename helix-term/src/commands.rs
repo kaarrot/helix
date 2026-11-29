@@ -2357,14 +2357,13 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
     let doc_text = doc.text().slice(..);
     let viewport = view.inner_area(doc);
     let text_fmt = doc.text_format(viewport.width, None);
-    (view_offset.anchor, view_offset.vertical_offset) = char_idx_at_visual_offset(
+    (view_offset.anchor, view_offset.vertical_offset) = helix_core::view_offset_at_visual_offset(
         doc_text,
         view_offset.anchor,
         view_offset.vertical_offset as isize + offset,
-        0,
         &text_fmt,
-        // &annotations,
         &view.text_annotations(&*doc, None),
+        true,
     );
     doc.set_view_offset(view.id, view_offset);
 
@@ -2401,30 +2400,52 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
     let mut head;
     match direction {
         Forward => {
+            let target_row = view_offset.vertical_offset + scrolloff;
             let off;
-            (head, off) = char_idx_at_visual_offset(
-                doc_text,
-                view_offset.anchor,
-                (view_offset.vertical_offset + scrolloff) as isize,
-                0,
-                &text_fmt,
-                &annotations,
-            );
+            if view_offset.anchor == 0 {
+                annotations.reset_pos(0);
+                let leading = annotations.leading_virtual_lines(0);
+                if target_row < leading {
+                    head = 0;
+                    off = 0;
+                } else {
+                    (head, off) = helix_core::char_idx_at_visual_block_offset(
+                        doc_text, 0, target_row, 0, &text_fmt, &annotations,
+                    );
+                }
+            } else {
+                (head, off) = char_idx_at_visual_offset(
+                    doc_text,
+                    view_offset.anchor,
+                    target_row as isize,
+                    0,
+                    &text_fmt,
+                    &annotations,
+                );
+            }
             head += (off != 0) as usize;
             if head <= cursor {
                 return;
             }
         }
         Backward => {
-            head = char_idx_at_visual_offset(
-                doc_text,
-                view_offset.anchor,
-                (view_offset.vertical_offset + height - scrolloff - 1) as isize,
-                0,
-                &text_fmt,
-                &annotations,
-            )
-            .0;
+            let target_row = view_offset.vertical_offset + height - scrolloff - 1;
+            head = if view_offset.anchor == 0 {
+                helix_core::char_idx_at_visual_block_offset(
+                    doc_text, 0, target_row, 0, &text_fmt, &annotations,
+                )
+                .0
+            } else {
+                char_idx_at_visual_offset(
+                    doc_text,
+                    view_offset.anchor,
+                    target_row as isize,
+                    0,
+                    &text_fmt,
+                    &annotations,
+                )
+                .0
+            };
             if head >= cursor {
                 return;
             }
@@ -4703,23 +4724,46 @@ fn goto_last_change(cx: &mut Context) {
 }
 
 fn goto_first_change_impl(cx: &mut Context, reverse: bool) {
-    let editor = &mut cx.editor;
-    let (view, doc) = current!(editor);
-    if let Some(handle) = doc.diff_handle_for_view(view.id) {
+    let mut moved = false;
+    {
+        let editor = &mut cx.editor;
+        let (view, doc) = current!(editor);
+        let in_diff_view = editor.diff.views.contains_key(&view.id);
+        let Some(handle) = doc.diff_handle_for_view(view.id).cloned() else {
+            editor.set_status("Diff is not available in current buffer");
+            return;
+        };
         let hunk = {
             let diff = handle.load();
-            let idx = if reverse {
-                diff.len().saturating_sub(1)
+            if diff.is_empty() {
+                None
             } else {
-                0
-            };
-            diff.nth_hunk(idx)
+                let idx = if reverse {
+                    diff.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                Some(diff.nth_hunk(idx))
+            }
+        };
+        let Some(hunk) = hunk else {
+            editor.set_status("No diff hunks in this comparison");
+            return;
         };
         if hunk != Hunk::NONE {
             let range = hunk_range(hunk, doc.text().slice(..));
             push_jump(view, doc);
-            doc.set_selection(view.id, Selection::single(range.anchor, range.head));
+            let selection = if in_diff_view {
+                Selection::point(range.from())
+            } else {
+                Selection::single(range.anchor, range.head)
+            };
+            doc.set_selection(view.id, selection);
+            moved = true;
         }
+    }
+    if moved {
+        sync_split_diff_after_hunk_jump(cx);
     }
 }
 
@@ -4795,8 +4839,10 @@ fn goto_next_change_impl(cx: &mut Context, direction: Direction) {
         }
     };
     cx.editor.apply_motion(motion);
+    sync_split_diff_after_hunk_jump(cx);
+}
 
-    // Sync the paired pane in a split diff view
+fn sync_split_diff_after_hunk_jump(cx: &mut Context) {
     let view_id = view!(cx.editor).id;
     let scrolloff = cx.editor.config().scrolloff;
 
@@ -6434,16 +6480,24 @@ fn match_brackets(cx: &mut Context) {
 fn show_jump(cx: &mut Context, from_doc: DocumentId, doc_id: DocumentId, selection: Selection) {
     let scrolloff = cx.editor.config().scrolloff;
     let view_id = view!(cx.editor).id;
+    let leaving_merge = cx.editor.leaves_merge(view_id, doc_id);
     if cx.editor.leaves_diff(view_id, doc_id) {
         cx.editor.suspend_diff_view(view_id);
     }
-    if cx.editor.diff.merge_views.get(&view_id).is_some_and(|state| {
-        view_id == state.result_view_id && doc_id != state.result_doc_id
-    }) {
-        cx.editor.close_merge_view(view_id);
-    }
 
     view_mut!(cx.editor).doc = doc_id;
+    // Document we switch to might not have been opened in the view before;
+    // initialize it before closing sibling merge views triggers `_refresh()`.
+    if let Some(doc) = cx.editor.documents.get_mut(&doc_id) {
+        doc.ensure_view_init(view_id);
+    }
+    if leaving_merge {
+        cx.editor
+            .close_merge_session_leaving_view(view_id, &[doc_id]);
+        if cx.editor.tree.contains(view_id) {
+            cx.editor.focus(view_id);
+        }
+    }
     let (view, doc) = current!(cx.editor); // refetch doc
 
     if doc.id() != from_doc {

@@ -137,10 +137,10 @@ impl DiffProvider {
         }
     }
 
-    fn get_workdir(&self, file: &Path) -> Result<PathBuf> {
+    fn get_workdir(&self, _file: &Path) -> Result<PathBuf> {
         match self {
             #[cfg(feature = "git")]
-            Self::Git => git::workdir(file),
+            Self::Git => git::workdir(_file),
             Self::None => bail!("No version control system found"),
         }
     }
@@ -153,10 +153,10 @@ impl DiffProvider {
         }
     }
 
-    fn resolve_commit_id(&self, path: &Path, rev: &str) -> Result<String> {
+    fn resolve_commit_id(&self, _path: &Path, _rev: &str) -> Result<String> {
         match self {
             #[cfg(feature = "git")]
-            Self::Git => git::resolve_commit_id(path, rev),
+            Self::Git => git::resolve_commit_id(_path, _rev),
             Self::None => bail!("No diff support compiled in"),
         }
     }

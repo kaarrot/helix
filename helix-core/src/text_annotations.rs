@@ -152,6 +152,13 @@ pub trait LineAnnotation {
         usize::MAX
     }
 
+    /// Virtual lines to reserve *before* `first_doc_line` when formatting starts
+    /// at the beginning of a block (for example, top-of-file diff spacers before
+    /// line 0).
+    fn leading_virtual_lines(&mut self, _first_doc_line: usize) -> usize {
+        0
+    }
+
     /// This function is called at the end of a visual line to insert virtual text
     ///
     /// # Returns
@@ -484,6 +491,14 @@ impl<'a> TextAnnotations<'a> {
                 };
             }
         }
+    }
+
+    pub fn leading_virtual_lines(&self, first_doc_line: usize) -> usize {
+        let mut rows = 0;
+        for (_, layer) in &self.line_annotations {
+            rows += unsafe { layer.get().leading_virtual_lines(first_doc_line) };
+        }
+        rows
     }
 
     pub(crate) fn virtual_lines_at(

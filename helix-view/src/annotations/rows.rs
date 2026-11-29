@@ -148,11 +148,18 @@ pub enum VirtualRow {
 pub struct VirtualRowPlan {
     /// Sorted by document line. Rows are emitted after their line, in slice order.
     rows: Vec<(usize, Vec<VirtualRow>)>,
+    /// Alignment spacers to reserve *before* document line 0 (for top-of-file
+    /// insertions on the opposite pane).
+    leading_spacers: usize,
 }
 
 impl VirtualRowPlan {
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows.is_empty() && self.leading_spacers == 0
+    }
+
+    pub fn leading_spacers(&self) -> usize {
+        self.leading_spacers
     }
 
     /// The rows to emit after `doc_line`, in render order.
@@ -186,6 +193,7 @@ impl VirtualRowPlan {
 #[derive(Default)]
 pub struct VirtualRowPlanBuilder {
     by_line: BTreeMap<usize, Vec<VirtualRow>>,
+    leading_spacers: usize,
 }
 
 impl VirtualRowPlanBuilder {
@@ -195,10 +203,12 @@ impl VirtualRowPlanBuilder {
 
     /// Alignment padding for a side-by-side diff, from the hunks of `diff_handle`.
     ///
-    /// Emitted after the line *preceding* the hunk, so padding sits above the
-    /// hunk's first line rather than below it.
-    pub fn add_diff_spacers(&mut self, diff_handle: &DiffHandle) {
+    /// Emitted after the last line of the hunk (or as leading virtual rows before
+    /// line 0 for top-of-file insertions on a non-empty buffer) so paired lines
+    /// align from the top and deficit rows pad the bottom of the hunk.
+    pub fn add_diff_spacers(&mut self, diff_handle: &DiffHandle, text: &Rope) {
         let diff = diff_handle.load();
+        let has_content = text.len_chars() > 0;
         for i in 0..diff.len() {
             let hunk = diff.nth_hunk(i);
             let before_len = hunk.before.len() as usize;
@@ -207,11 +217,15 @@ impl VirtualRowPlanBuilder {
                 continue;
             }
             let deficit = before_len - after_len;
-            let emit_after = (hunk.after.start as usize).saturating_sub(1);
-            self.by_line
-                .entry(emit_after)
-                .or_default()
-                .extend(std::iter::repeat(VirtualRow::Spacer).take(deficit));
+            if hunk.after.end == 0 && has_content {
+                self.leading_spacers += deficit;
+            } else {
+                let emit_after = (hunk.after.end as usize).saturating_sub(1);
+                self.by_line
+                    .entry(emit_after)
+                    .or_default()
+                    .extend(std::iter::repeat(VirtualRow::Spacer).take(deficit));
+            }
         }
     }
 
@@ -284,7 +298,7 @@ impl VirtualRowPlanBuilder {
             } else {
                 raw_emit_after
             };
-            *padding.entry(emit_after).or_default() +=
+            let extra: usize =
                 if visible.contains(&emit_after) || visible.contains(&raw_emit_after) {
                     (missing..before_end)
                         .map(|line| line_height(peer, line, peer_format, peer_annotations))
@@ -303,6 +317,11 @@ impl VirtualRowPlanBuilder {
                         .sum();
                     (before_end - missing).saturating_sub(hidden)
                 };
+            if hunk.after.end == 0 && text.len_chars() > 0 {
+                self.leading_spacers += extra;
+            } else {
+                *padding.entry(emit_after).or_default() += extra;
+            }
         }
 
         for (line, rows) in padding {
@@ -334,6 +353,7 @@ impl VirtualRowPlanBuilder {
     pub fn build(self) -> VirtualRowPlan {
         VirtualRowPlan {
             rows: self.by_line.into_iter().collect(),
+            leading_spacers: self.leading_spacers,
         }
     }
 }
@@ -354,6 +374,14 @@ impl VirtualRowLines {
 }
 
 impl LineAnnotation for VirtualRowLines {
+    fn leading_virtual_lines(&mut self, first_doc_line: usize) -> usize {
+        if first_doc_line == 0 {
+            self.plan.leading_spacers()
+        } else {
+            0
+        }
+    }
+
     fn insert_virtual_lines_on_soft_wrap(&mut self, _: usize, _: Position, _: usize) -> Position {
         Position::default()
     }
@@ -831,5 +859,68 @@ mod test {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn unwrapped_replacement_places_spacers_after_last_line_of_hunk() {
+        let peer = Rope::from("p1\np2\np3\np4\ntail\n");
+        let doc = Rope::from("d1\nd2\ntail\n");
+        let handle = settled_diff(&peer, &doc).await;
+
+        let mut builder = VirtualRowPlanBuilder::new();
+        builder.add_diff_spacers(&handle, &doc);
+        let plan = Rc::new(builder.build());
+
+        assert!(plan.rows_at(0).is_empty());
+        assert_eq!(plan.rows_at(1), vec![VirtualRow::Spacer; 2]);
+        assert_eq!(plan.leading_spacers(), 0);
+    }
+
+    #[tokio::test]
+    async fn top_of_file_insertion_reserves_leading_virtual_lines() {
+        let peer = Rope::from("new1\nnew2\nnew3\norig1\norig2\n");
+        let doc = Rope::from("orig1\norig2\n");
+        let handle = settled_diff(&peer, &doc).await;
+
+        let mut builder = VirtualRowPlanBuilder::new();
+        builder.add_diff_spacers(&handle, &doc);
+        let plan = Rc::new(builder.build());
+        assert_eq!(plan.leading_spacers(), 3);
+        assert!(plan.rows_at(0).is_empty());
+
+        let format = TextFormat::default();
+        let mut annotations = TextAnnotations::default();
+        annotations.add_line_annotation(Box::new(VirtualRowLines::new(plan)));
+
+        let orig1_row =
+            DocumentFormatter::new_at_prev_checkpoint(doc.slice(..), &format, &annotations, 0)
+                .find(|g| g.line_idx == 0)
+                .unwrap()
+                .visual_pos
+                .row;
+        let orig2_row =
+            DocumentFormatter::new_at_prev_checkpoint(doc.slice(..), &format, &annotations, 0)
+                .find(|g| g.line_idx == 1)
+                .unwrap()
+                .visual_pos
+                .row;
+        assert_eq!(orig1_row, 3);
+        assert_eq!(orig2_row, 4);
+
+        let mut anchor = 0;
+        let mut v_off = 0;
+        let mut trace = vec![(anchor, v_off)];
+        for _ in 0..4 {
+            (anchor, v_off) = helix_core::view_offset_at_visual_offset(
+                doc.slice(..),
+                anchor,
+                v_off as isize + 1,
+                &format,
+                &annotations,
+                true,
+            );
+            trace.push((anchor, v_off));
+        }
+        assert_eq!(trace, vec![(0, 0), (0, 1), (0, 2), (0, 3), (6, 0)]);
     }
 }

@@ -804,7 +804,11 @@ impl Application {
         let mut event = first;
         loop {
             let mut batched = 1usize;
-            let mut need_redraw = self.handle_terminal_events(event);
+            // Drain callbacks queued by earlier state changes (such as
+            // `DocumentFocusLost`) before handling new input so a stale
+            // focus-loss hook cannot dismiss a Prompt opened by `event`.
+            let mut need_redraw = self.drain_job_callbacks();
+            need_redraw |= self.handle_terminal_events(event);
             need_redraw |= self.drain_job_callbacks();
             while !self.editor.should_close() {
                 let Some(next) = self.take_available_event(input_stream).await else {

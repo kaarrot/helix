@@ -70,13 +70,14 @@ mod virtual_row_tests {
                 let theme = &helix_view::theme::DEFAULT_THEME;
                 let hits = Rc::new(RefCell::new(Vec::new()));
                 let mut decorations = DecorationManager::default();
+                let area = Rect::new(0, 0, 12, 12);
                 decorations.add_decoration(crate::ui::diff::VirtualRowDecoration::new(
                     plan,
+                    area,
                     theme,
                     helix_view::ViewId::default(),
                     hits.clone(),
                 ));
-                let area = Rect::new(0, 0, 12, 12);
                 let mut surface = Surface::empty(area);
                 let mut renderer =
                     TextRenderer::new(&mut surface, &doc, theme, Position::new(offset, 0), area);
@@ -166,6 +167,9 @@ pub fn render_text(
 ) {
     let mut formatter =
         DocumentFormatter::new_at_prev_checkpoint(text, text_fmt, text_annotations, anchor);
+    if anchor == 0 && text_annotations.leading_virtual_lines(0) > 0 {
+        decorations.render_leading_virtual_lines(renderer);
+    }
 
     // Seek to the visual row the anchor lands on. The rows of the block above it are off
     // screen, but the part of the anchor's own row that precedes the anchor still has to be
@@ -179,7 +183,7 @@ pub fn render_text(
     // advance on a line break, and the anchor precedes this block's line break.
     let mut buffered = Vec::new();
     let mut row_off = 0;
-    if text_fmt.soft_wrap {
+    if text_fmt.soft_wrap && anchor > 0 {
         while let Some(grapheme) = formatter.next() {
             if grapheme.visual_pos.row != row_off {
                 buffered.clear();

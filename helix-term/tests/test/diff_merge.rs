@@ -1088,7 +1088,7 @@ async fn merge_workflow_resolves_conflicts_and_stages_file() -> anyhow::Result<(
             (
                 Some("<space>mb"),
                 Some(&|app| {
-                    assert_status(app, "Accepted both version", Severity::Info);
+                    assert_status(app, "Accepted both versions", Severity::Info);
                     let text = current_doc_text(app);
                     assert!(text.contains("second ours\nsecond theirs\n"));
                 }),
@@ -3912,6 +3912,451 @@ async fn changed_file_navigation_skips_files_with_no_effective_diff() -> anyhow:
     assert_eq!(
         app.editor.get_status().map(|(msg, _)| msg.as_ref()),
         Some("No changed files in this comparison")
+    );
+
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// D1: `:reset-diff-change` / `<space>md` in the left (inverted) pane of `:diff-buffer`
+/// must invert hunk coordinates and never panic when the left buffer is shorter than the right.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_diff_change_on_inverted_diff_buffer_left_pane_does_not_panic() -> anyhow::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let left_path = temp.path().join("left.txt");
+    let right_path = temp.path().join("right.txt");
+    std::fs::write(&left_path, "a\n")?;
+    std::fs::write(&right_path, "x\ny\nz\nw\n")?;
+
+    let mut app = AppBuilder::new().with_file(&left_path, None).build()?;
+    let mut harness = AppTestHarness::new();
+    let left_doc = app.editor.tree.get(app.editor.tree.focus).doc;
+    let right_doc = app.editor.open(&right_path, Action::Load)?;
+
+    app.editor
+        .open_buffer_diff_view(left_doc, right_doc, Some(true))?;
+    assert!(harness.wait_for_idle(&mut app).await?);
+
+    let state = main_diff_state(&app);
+    app.editor.focus(state.base_view_id);
+    assert!(harness.send_keys(&mut app, "<space>md").await?);
+    assert!(!app.editor.is_err(), "{:?}", app.editor.get_status());
+    assert_eq!(current_doc_text(&app), "x\ny\nz\nw\n");
+
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// D2: Accepting from inside a conflict block leaves the cursor inside `LastResolution`
+/// so immediate side-switching works without undo; accepting an empty side before an
+/// adjacent conflict does not skip the following conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_accept_cursor_and_adjacent_empty_conflict_navigation() -> anyhow::Result<()> {
+    let repo = GitRepoFixture::new()?;
+    repo.write_file("conflict.txt", "line1\nline2\n")?;
+    repo.commit_all("base")?;
+
+    repo.checkout_new_branch("side")?;
+    repo.write_file("conflict.txt", "theirs1\ntheirs2\n")?;
+    repo.commit_all("side")?;
+
+    repo.checkout("main")?;
+    repo.write_file("conflict.txt", "ours1\nours2\n")?;
+    repo.commit_all("main")?;
+    repo.merge_expect_conflict("side")?;
+
+    let _cwd = CwdGuard::enter(repo.path()).await?;
+    let mut app = AppBuilder::new()
+        .with_file(repo.file("conflict.txt"), None)
+        .build()?;
+    let mut harness = AppTestHarness::new();
+    assert!(harness.send_keys(&mut app, ":merge<ret>").await?);
+
+    // Move cursor to the middle of the conflict (`ours1` line, not `<<<<<<<`).
+    assert!(harness.send_keys(&mut app, "j").await?);
+    assert!(harness.send_keys(&mut app, "<space>mo").await?);
+    assert_status(&app, "Accepted HEAD version", Severity::Info);
+    assert_eq!(current_doc_text(&app), "ours1\nours2\n");
+
+    // Immediately switch to incoming without undo — must work even though we accepted from line 1.
+    assert!(harness.send_keys(&mut app, "<space>mt").await?);
+    assert_status(&app, "Switched to incoming version", Severity::Info);
+    assert_eq!(current_doc_text(&app), "theirs1\ntheirs2\n");
+
+    // Now test adjacent conflicts where the first conflict has an empty `ours` side.
+    let state = app
+        .editor
+        .merge_state_for_view(app.editor.tree.focus)
+        .unwrap()
+        .clone();
+    {
+        let doc = app.editor.documents.get_mut(&state.result_doc_id).unwrap();
+        let adjacent = concat!(
+            "<<<<<<< HEAD\n",
+            "=======\n",
+            "only_theirs_1\n",
+            ">>>>>>> side\n",
+            "<<<<<<< HEAD\n",
+            "ours_2\n",
+            "=======\n",
+            "theirs_2\n",
+            ">>>>>>> side\n",
+        );
+        let tx = Transaction::change(
+            doc.text(),
+            [(0, doc.text().len_chars(), Some(adjacent.into()))].into_iter(),
+        );
+        doc.apply(&tx, state.result_view_id);
+        doc.set_selection(state.result_view_id, helix_core::Selection::point(0));
+    }
+
+    // `<space>mO` accepts empty HEAD for Conflict 1 and must land on Conflict 2 (line 0), not skip it.
+    assert!(harness.send_keys(&mut app, "<space>mO").await?);
+    assert_status(&app, "Conflict 1/1", Severity::Info);
+    assert_eq!(current_cursor_line(&app), 0);
+    assert!(current_doc_text(&app).starts_with("<<<<<<< HEAD\nours_2\n"));
+
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// D3: Jumping backward (`<C-o>`) out of a merge side pane (`OURS`/`THEIRS`) must tear down
+/// the merge session rather than leaving orphaned merge panes behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn jump_backward_from_merge_side_pane_closes_merge_session() -> anyhow::Result<()> {
+    let repo = GitRepoFixture::new()?;
+    repo.write_file("other.txt", "other\n")?;
+    repo.write_file("conflict.txt", "base\n")?;
+    repo.commit_all("base")?;
+
+    repo.checkout_new_branch("side")?;
+    repo.write_file("conflict.txt", "theirs\n")?;
+    repo.commit_all("side")?;
+
+    repo.checkout("main")?;
+    repo.write_file("conflict.txt", "ours\n")?;
+    repo.commit_all("main")?;
+    repo.merge_expect_conflict("side")?;
+
+    let _cwd = CwdGuard::enter(repo.path()).await?;
+    let mut app = AppBuilder::new()
+        .with_file(repo.file("conflict.txt"), None)
+        .build()?;
+    let mut harness = AppTestHarness::new();
+    let other_doc = app.editor.open(&repo.file("other.txt"), Action::Load)?;
+    assert!(harness.send_keys(&mut app, ":merge<ret>").await?);
+
+    let state = app
+        .editor
+        .merge_state_for_view(app.editor.tree.focus)
+        .unwrap()
+        .clone();
+    // Focus OURS pane and push a jumplist entry to `other.txt`, then jump backward.
+    app.editor.focus(state.ours_view_id);
+    app.editor
+        .tree
+        .get_mut(state.ours_view_id)
+        .jumps
+        .push((other_doc, helix_core::Selection::point(0)));
+
+    assert!(harness.send_keys(&mut app, "<C-o>").await?);
+    assert!(
+        app.editor.diff.merge_views.is_empty(),
+        "jumping out of OURS pane should close the merge session"
+    );
+    assert_eq!(app.editor.tree.views().count(), 1);
+    assert_eq!(app.editor.tree.get(app.editor.tree.focus).doc, other_doc);
+
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// D4: Merge `OURS` and `THEIRS` panes should render minus and plus diff gutter styles
+/// matching split diff views.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_side_panes_use_minus_and_plus_gutter_styles() -> anyhow::Result<()> {
+    let repo = GitRepoFixture::new()?;
+    repo.write_file("conflict.txt", "base\n")?;
+    repo.commit_all("base")?;
+
+    repo.checkout_new_branch("side")?;
+    repo.write_file("conflict.txt", "theirs\n")?;
+    repo.commit_all("side")?;
+
+    repo.checkout("main")?;
+    repo.write_file("conflict.txt", "ours\n")?;
+    repo.commit_all("main")?;
+    repo.merge_expect_conflict("side")?;
+
+    let _cwd = CwdGuard::enter(repo.path()).await?;
+    let mut app = AppBuilder::new()
+        .with_file(repo.file("conflict.txt"), None)
+        .build()?;
+    let mut harness = AppTestHarness::new();
+    assert!(harness.send_keys(&mut app, ":merge<ret>").await?);
+    assert!(harness.wait_for_idle(&mut app).await?);
+
+    let state = app
+        .editor
+        .merge_state_for_view(app.editor.tree.focus)
+        .unwrap()
+        .clone();
+    let expected_minus = app.editor.theme.get("diff.minus.gutter");
+    let expected_plus = app.editor.theme.get("diff.plus.gutter");
+
+    let ours_style = {
+        let ours_view = app.editor.tree.get(state.ours_view_id);
+        let ours_doc = app.editor.document(state.ours_doc_id).unwrap();
+        let mut gutter = helix_view::gutter::diff(&app.editor, ours_doc, ours_view, &app.editor.theme, false);
+        let mut out = String::new();
+        gutter(0, false, true, &mut out)
+    };
+    let theirs_style = {
+        let theirs_view = app.editor.tree.get(state.theirs_view_id);
+        let theirs_doc = app.editor.document(state.theirs_doc_id).unwrap();
+        let mut gutter =
+            helix_view::gutter::diff(&app.editor, theirs_doc, theirs_view, &app.editor.theme, false);
+        let mut out = String::new();
+        gutter(0, false, true, &mut out)
+    };
+
+    assert_eq!(ours_style, Some(expected_minus));
+    assert_eq!(theirs_style, Some(expected_plus));
+
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// D5: `[G` / `]G` in split diff views collapse selections to a point and sync the paired pane;
+/// `:copy-path url` on an empty base pane for a newly added file falls back to `path:line`.
+#[tokio::test(flavor = "multi_thread")]
+async fn goto_first_last_change_syncs_split_and_missing_base_copy_url_falls_back(
+) -> anyhow::Result<()> {
+    let repo = GitRepoFixture::new()?;
+    repo.write_file("tracked.txt", "l1\nl2\nl3\nl4\nl5\nl6\n")?;
+    repo.commit_all("initial")?;
+    repo.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/project.git",
+    ])?;
+    repo.write_file("tracked.txt", "L1\nl2\nl3\nl4\nl5\nL6\n")?;
+    repo.write_file("added.txt", "brand new\n")?;
+
+    let _cwd = CwdGuard::enter(repo.path()).await?;
+    let mut config = test_config();
+    config.editor.clipboard_provider = helix_view::clipboard::ClipboardProvider::None;
+    let mut app = AppBuilder::new()
+        .with_config(config)
+        .with_file(repo.file("tracked.txt"), None)
+        .build()?;
+    let mut harness = AppTestHarness::new();
+    app.editor
+        .open_diff_view(&repo.file("tracked.txt"), "HEAD", Some(true))?;
+    assert!(harness.wait_for_idle(&mut app).await?);
+
+    // `]G` jumps to last hunk (line 5), collapses selection, and syncs paired pane.
+    assert!(harness.send_keys(&mut app, "]G").await?);
+    assert_split_diff_cursor_line(&app, 5);
+    {
+        let view = app.editor.tree.get(app.editor.tree.focus);
+        let doc = app.editor.document(view.doc).unwrap();
+        assert_eq!(doc.selection(view.id).primary().len(), 1);
+    }
+    // `[G` jumps to first hunk (line 0) and syncs paired pane.
+    assert!(harness.send_keys(&mut app, "[G").await?);
+    assert_split_diff_cursor_line(&app, 0);
+
+    // Newly added file: base pane does not exist in HEAD, so `:copy-path url` must not emit a 404 URL.
+    app.editor
+        .open_diff_view(&repo.file("added.txt"), "HEAD", Some(true))?;
+    assert!(harness.wait_for_idle(&mut app).await?);
+    let added_state = main_diff_state(&app);
+    app.editor.focus(added_state.base_view_id);
+    assert!(harness.send_keys(&mut app, ":copy-path url<ret>").await?);
+    let copied = app
+        .editor
+        .registers
+        .first('+', &app.editor)
+        .unwrap()
+        .into_owned();
+    assert!(
+        !copied.starts_with("https://"),
+        "missing base file should not produce a commit URL: {copied}"
+    );
+    assert!(copied.contains("added.txt:1"), "{copied}");
+
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// V2 + V3: `View::text_annotations` includes `DiffAlignment` for all layout/hit-test callers
+/// (not just rendering), including leading spacers at line 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn split_diff_view_layout_and_hit_testing_account_for_virtual_spacers() -> anyhow::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let left_path = temp.path().join("base.txt");
+    let right_path = temp.path().join("working.txt");
+    std::fs::write(&left_path, "orig0\norig1\n")?;
+    std::fs::write(&right_path, "ins0\nins1\nins2\norig0\norig1\n")?;
+
+    let mut app = AppBuilder::new().with_file(&left_path, None).build()?;
+    let mut harness = AppTestHarness::new();
+    let left_doc = app.editor.tree.get(app.editor.tree.focus).doc;
+    let right_doc = app.editor.open(&right_path, Action::Load)?;
+
+    app.editor
+        .open_buffer_diff_view(left_doc, right_doc, Some(true))?;
+    assert!(harness.wait_for_idle(&mut app).await?);
+
+    let state = main_diff_state(&app);
+    let base_view = app.editor.tree.get(state.base_view_id);
+    let base_doc = app.editor.document(state.base_doc_id).unwrap();
+
+    // `screen_coords_at_pos` must see the 3 leading virtual spacers above `orig0`.
+    let orig0_coords = base_view
+        .screen_coords_at_pos(base_doc, base_doc.text().slice(..), 0)
+        .unwrap();
+    assert_eq!(orig0_coords.row, 3);
+
+    // Clicking on a leading virtual spacer (visual row 0..3) returns None when ignoring virtual text,
+    // while clicking on visual row 3 hits `orig0` (char 0).
+    assert_eq!(base_view.pos_at_visual_coords(base_doc, 0, 0, true), None);
+    assert_eq!(base_view.pos_at_visual_coords(base_doc, 2, 0, true), None);
+    assert_eq!(
+        base_view.pos_at_visual_coords(base_doc, 3, 0, true),
+        Some(0)
+    );
+
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// V4: Under soft-wrap, rendering a split diff pane paints spacer background only on virtual
+/// spacer rows (after the final wrapped row), never overwriting subsequent wrapped text rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn soft_wrapped_split_diff_renders_spacers_without_overpainting_wrapped_rows(
+) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let left_path = temp.path().join("base.txt");
+    let right_path = temp.path().join("working.txt");
+    std::fs::write(
+        &left_path,
+        "this is a long wrapped line spanning several rows\ntail\n",
+    )?;
+    std::fs::write(
+        &right_path,
+        "this is a long wrapped line spanning several rows\nextra1\nextra2\ntail\n",
+    )?;
+
+    let mut config = test_config();
+    config.editor.soft_wrap.enable = Some(true);
+    let mut app = AppBuilder::new()
+        .with_config(config)
+        .with_file(&left_path, None)
+        .build()?;
+    let mut harness = AppTestHarness::new();
+    let left_doc = app.editor.tree.get(app.editor.tree.focus).doc;
+    let right_doc = app.editor.open(&right_path, Action::Load)?;
+
+    app.editor
+        .open_buffer_diff_view(left_doc, right_doc, Some(true))?;
+    assert!(harness.wait_for_idle(&mut app).await?);
+    app.editor
+        .resize(helix_view::graphics::Rect::new(0, 0, 50, 20));
+
+    let state = main_diff_state(&app);
+    let base_view = app.editor.tree.get(state.base_view_id);
+    let base_doc = app.editor.document(state.base_doc_id).unwrap();
+
+    // `tail` (line 1) must be positioned after all wrapped rows of line 0 plus the 2 spacers,
+    // and line 0's wrapped rows must be consecutive without spacers injected between them.
+    let line0_start = base_view
+        .screen_coords_at_pos(base_doc, base_doc.text().slice(..), 0)
+        .unwrap();
+    let line0_end = base_view
+        .screen_coords_at_pos(
+            base_doc,
+            base_doc.text().slice(..),
+            base_doc.text().line_to_char(1) - 1,
+        )
+        .unwrap();
+    let tail_pos = base_view
+        .screen_coords_at_pos(
+            base_doc,
+            base_doc.text().slice(..),
+            base_doc.text().line_to_char(1),
+        )
+        .unwrap();
+
+    assert_eq!(line0_start.row, 0);
+    assert!(
+        line0_end.row >= 2,
+        "expected line 0 to wrap across >=3 rows, got end row {}",
+        line0_end.row
+    );
+    assert_eq!(
+        tail_pos.row,
+        line0_end.row + 3,
+        "expected 2 spacer rows between last wrapped row of line 0 and tail"
+    );
+
+    // Every intermediate wrapped row of line 0 must hit-test as real text (not virtual spacer).
+    for r in 0..=line0_end.row {
+        assert!(
+            base_view
+                .pos_at_visual_coords(base_doc, r as u16, 0, true)
+                .is_some(),
+            "wrapped row {r} should be real text, not a virtual spacer"
+        );
+    }
+    // The two rows immediately after line 0's last wrapped row must be virtual spacers.
+    for r in (line0_end.row + 1)..tail_pos.row {
+        assert_eq!(
+            base_view.pos_at_visual_coords(base_doc, r as u16, 0, true),
+            None,
+            "row {r} should be a virtual spacer"
+        );
+    }
+
+    // Also render the pane into a buffer and verify spacer shading never overpaints wrapped text
+    // rows and spans the full pane width (including gutter) on spacer rows.
+    let mut surface = tui::buffer::Buffer::empty(helix_view::graphics::Rect::new(0, 0, 50, 20));
+    let editor_view = helix_term::ui::EditorView::new(helix_term::keymap::Keymaps::default());
+    editor_view.render_view(
+        &app.editor,
+        base_doc,
+        base_view,
+        helix_view::graphics::Rect::new(0, 0, 50, 20),
+        &mut surface,
+        false,
+    );
+    let spacer_row = (line0_end.row + 1) as u16;
+    let text_x = base_view.area.x + base_view.gutter_offset(base_doc);
+    let spacer_bg = surface.get(text_x, spacer_row).unwrap().bg;
+    let gutter_spacer_bg = surface.get(base_view.area.x, spacer_row).unwrap().bg;
+    let wrapped_text_bg = surface.get(text_x, 1).unwrap().bg;
+    let tail_bg = surface.get(text_x, tail_pos.row as u16).unwrap().bg;
+    assert_eq!(
+        gutter_spacer_bg, spacer_bg,
+        "spacer shading should cover the gutter as well as text area"
+    );
+    assert_ne!(
+        wrapped_text_bg, spacer_bg,
+        "intermediate wrapped row must not be overpainted with spacer background"
+    );
+    assert_ne!(
+        tail_bg, spacer_bg,
+        "tail line after spacers must not be overpainted with spacer background"
     );
 
     assert!(harness.send_keys(&mut app, "<space>mq").await?);

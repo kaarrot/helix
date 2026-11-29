@@ -346,6 +346,7 @@ These scopes are used for theming the editor interface:
 | `ui.virtual.wrap`                 | Soft-wrap indicator (see the [`editor.soft-wrap` config][editor-section])                      |
 | `ui.virtual.jump-label`           | Style for virtual jump labels                                                                  |
 | `ui.virtual.fold`                 | Text shown after the first line of a fold (falls back to `ui.virtual.inlay-hint`), and the `▸` fold marker in the gutter (falls back to `ui.linenr`) |
+| `ui.diff.spacer`                  | Background style for virtual alignment spacer lines in split diff views                        |
 | `ui.menu`                         | Code and command completion menus                                                              |
 | `ui.menu.selected`                | Selected autocomplete item                                                                     |
 | `ui.menu.scroll`                  | `fg` sets thumb color, `bg` sets track color of scrollbar                                      |

@@ -222,6 +222,9 @@ pub fn visual_offset_from_anchor(
     if pos < block_start {
         return Err(VisualOffsetError::PosBeforeAnchorRow);
     }
+    if anchor == 0 && block_start == 0 {
+        anchor_line = Some(0);
+    }
 
     let can_skip = !text_fmt.soft_wrap;
     // char index at which the document line currently being traversed ends, refreshed
@@ -447,6 +450,60 @@ pub fn char_idx_at_visual_offset(
         text_fmt,
         annotations,
     )
+}
+
+/// Like [`char_idx_at_visual_offset`], but returns `(anchor, vertical_offset)` suitable
+/// for storing as a `ViewPosition` even when `annotations` inserts leading virtual lines
+/// before line 0.
+///
+/// When `anchor_is_view_top` is true (i.e. `anchor` is an existing `ViewPosition::anchor`),
+/// `anchor == 0` refers to row 0 of the document (before any leading virtual lines).
+/// When `anchor_is_view_top` is false (e.g. `anchor` is a cursor char index), `anchor == 0`
+/// refers to the visual row containing character 0 (after any leading virtual lines).
+pub fn view_offset_at_visual_offset(
+    text: RopeSlice,
+    mut anchor: usize,
+    mut row_offset: isize,
+    text_fmt: &TextFormat,
+    annotations: &TextAnnotations,
+    anchor_is_view_top: bool,
+) -> (usize, usize) {
+    let mut pos = anchor;
+
+    if anchor_is_view_top && anchor == 0 {
+        annotations.reset_pos(0);
+        row_offset = row_offset.max(0);
+    } else {
+        loop {
+            let (visual_pos_in_block, block_char_offset) =
+                visual_offset_from_block(text, anchor, pos, text_fmt, annotations);
+            row_offset += visual_pos_in_block.row as isize;
+            anchor = block_char_offset;
+            if row_offset >= 0 {
+                break;
+            }
+
+            if block_char_offset == 0 {
+                row_offset = 0;
+                break;
+            }
+            pos = anchor;
+            anchor -= 1;
+        }
+    }
+
+    let target_row = row_offset as usize;
+    let (char_idx, virt_lines) =
+        char_idx_at_visual_block_offset(text, anchor, target_row, 0, text_fmt, annotations);
+
+    if anchor == 0 && char_idx == 0 {
+        annotations.reset_pos(0);
+        if annotations.leading_virtual_lines(0) > 0 {
+            return (0, target_row);
+        }
+    }
+
+    (char_idx, virt_lines)
 }
 
 /// This function behaves the same as `char_idx_at_visual_offset`, except that

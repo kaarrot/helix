@@ -824,6 +824,9 @@ impl EditorView {
         let current_doc = view!(editor).doc;
 
         for doc in editor.documents() {
+            if doc.is_virtual_base && !editor.tree.views().any(|(v, _)| v.doc == doc.id()) {
+                continue;
+            }
             let name = if doc.display_name_override.is_some() {
                 doc.display_name()
             } else {

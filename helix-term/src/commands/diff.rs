@@ -315,6 +315,18 @@ pub fn diff_prev_file(cx: &mut Context) {
 }
 
 fn diff_file(cx: &mut Context, direction: Direction) {
+    let view_id = cx.editor.tree.focus;
+    if cx
+        .editor
+        .diff
+        .views
+        .get(&view_id)
+        .is_some_and(|state| state.source == helix_view::diff_view::DiffViewSource::Buffers)
+    {
+        cycle_diff_pair(cx.editor, direction);
+        return;
+    }
+
     #[cfg(not(feature = "git"))]
     {
         let _ = direction;
@@ -323,14 +335,7 @@ fn diff_file(cx: &mut Context, direction: Direction) {
     #[cfg(feature = "git")]
     {
         let cwd = helix_stdx::env::current_working_dir();
-        let view_id = cx.editor.tree.focus;
         let state = cx.editor.diff.views.get(&view_id);
-        if state.is_some_and(|state| state.source == helix_view::diff_view::DiffViewSource::Buffers)
-        {
-            cx.editor
-                .set_error("Buffer comparisons have no changed-file list");
-            return;
-        }
         let split = state.map(|state| state.is_split());
         let range = state
             .map(|state| DiffRange {
@@ -1399,7 +1404,13 @@ fn restore_diff_toggle_position(editor: &mut Editor, mut position: DiffTogglePos
 pub fn diff_toggle_split_view(cx: &mut Context) {
     let view_id = view!(cx.editor).id;
     let Some(diff_state) = cx.editor.diff.views.get(&view_id).cloned() else {
-        cx.editor.set_error("Not in a diff view");
+        match cx.editor.restore_diff_pair_for_current_view() {
+            Ok(true) => cx.editor.set_status("Diff pair restored"),
+            Ok(false) => cx.editor.set_error("Not in a diff view"),
+            Err(err) => cx
+                .editor
+                .set_error(format!("Failed to restore diff pair: {err:#}")),
+        }
         return;
     };
     let was_split = diff_state.base_view_id != diff_state.working_view_id;
@@ -1537,6 +1548,9 @@ pub(crate) fn refresh_diff(editor: &mut Editor) -> anyhow::Result<()> {
         "Buffer comparisons already update with edits"
     );
     let position = capture_diff_toggle_position(editor, view_id, &state, state.is_split());
+    if state.target_ref.is_none() && !state.close_working_doc_on_close {
+        editor.reload_unmodified_working_doc(state.working_doc_id);
+    }
     editor.open_diff_view_range_with_paths(
         &state.base_path,
         &state.working_path,
@@ -1562,11 +1576,7 @@ pub fn diff_revert_hunk(cx: &mut Context) {
 }
 
 pub(crate) fn reset_diff_state(editor: &mut Editor) {
-    editor.diff.suspended.clear();
-    let views: Vec<_> = editor.diff.views.keys().copied().collect();
-    for id in views {
-        editor.close_diff_view(id);
-    }
+    editor.close_all_diff_pairs();
     let merges: Vec<_> = editor.diff.merge_views.keys().copied().collect();
     for id in merges {
         editor.close_merge_view(id);
@@ -1703,6 +1713,222 @@ fn set_checked_range(editor: &mut Editor, range: DiffRange) -> bool {
     } else {
         editor.diff.range = Some(range);
         true
+    }
+}
+
+pub(crate) struct DiffPairMeta {
+    id: helix_view::diff_view::DiffPairId,
+    is_active: bool,
+    is_split: bool,
+    is_stale: bool,
+    kind: &'static str,
+    label: String,
+    preview_doc_id: DocumentId,
+    working_path: PathBuf,
+    preview_line: Option<usize>,
+}
+
+fn format_diff_pair_label(editor: &Editor, pair: &helix_view::diff_view::DiffPair) -> String {
+    use helix_view::diff_view::DiffViewSource;
+
+    match pair.state.source {
+        DiffViewSource::Buffers => {
+            let base_name = editor
+                .document(pair.state.base_doc_id)
+                .map(|doc| doc.display_name().into_owned())
+                .unwrap_or_else(|| pair.state.git_ref.clone());
+            let working_name = editor
+                .document(pair.state.working_doc_id)
+                .map(|doc| doc.display_name().into_owned())
+                .unwrap_or_default();
+            format!("{base_name} ↔ {working_name}")
+        }
+        DiffViewSource::Git => {
+            let rel_working = helix_stdx::path::get_relative_path(&pair.state.working_path)
+                .to_string_lossy()
+                .into_owned();
+            let rel_base = helix_stdx::path::get_relative_path(&pair.state.base_path)
+                .to_string_lossy()
+                .into_owned();
+            let renamed = !pair.state.base_path.as_os_str().is_empty()
+                && pair.state.base_path != pair.state.working_path;
+            match (&pair.state.target_ref, renamed) {
+                (Some(target), true) => {
+                    format!("{}..{}  {rel_base} → {rel_working}", pair.state.base_ref, target)
+                }
+                (Some(target), false) => {
+                    format!("{}..{}  {rel_working}", pair.state.base_ref, target)
+                }
+                (None, true) => {
+                    format!("{}:{rel_base} ↔ {rel_working}", pair.state.base_ref)
+                }
+                (None, false) => {
+                    format!("{} ↔ {rel_working}", pair.state.base_ref)
+                }
+            }
+        }
+    }
+}
+
+fn build_diff_pair_items(editor: &mut Editor) -> Vec<DiffPairMeta> {
+    use helix_view::diff_view::DiffViewSource;
+
+    editor.prune_dead_diff_pairs();
+    editor.refresh_comparison_state();
+    let active_pair = editor.diff.active_pair_id(editor.tree.focus);
+
+    editor
+        .diff
+        .pairs
+        .iter()
+        .map(|pair| {
+            let preview_line = pair.working_cursor.and_then(|pos| {
+                let doc = editor.document(pair.state.working_doc_id)?;
+                let text = doc.text();
+                Some(text.char_to_line(pos.min(text.len_chars())))
+            });
+            let mut label = format_diff_pair_label(editor, pair);
+            if pair.state.stale {
+                label.push_str(" [stale]");
+            }
+            DiffPairMeta {
+                id: pair.id,
+                is_active: Some(pair.id) == active_pair,
+                is_split: pair.split,
+                is_stale: pair.state.stale,
+                kind: match pair.state.source {
+                    DiffViewSource::Buffers => "buf",
+                    DiffViewSource::Git => "git",
+                },
+                label,
+                preview_doc_id: pair.state.working_doc_id,
+                working_path: pair.state.working_path.clone(),
+                preview_line,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn make_diff_pair_picker(editor: &mut Editor) -> Option<Picker<DiffPairMeta, ()>> {
+    let items = build_diff_pair_items(editor);
+    if items.is_empty() {
+        return None;
+    }
+
+    let initial_cursor = if items.len() > 1 && items[0].is_active {
+        1
+    } else {
+        0
+    };
+
+    let columns = [
+        PickerColumn::new("flags", |meta: &DiffPairMeta, _| {
+            let mut flags = String::with_capacity(3);
+            flags.push(if meta.is_active { '*' } else { ' ' });
+            flags.push(if meta.is_split { 's' } else { 'i' });
+            if meta.is_stale {
+                flags.push('!');
+            }
+            flags.into()
+        }),
+        PickerColumn::new("kind", |meta: &DiffPairMeta, _| meta.kind.into()),
+        PickerColumn::new("pair", |meta: &DiffPairMeta, _| meta.label.clone().into()),
+    ];
+
+    let picker = Picker::new(columns, 2, items, (), |cx, meta, _action| {
+        if let Err(err) = cx.editor.open_diff_pair(meta.id) {
+            cx.editor
+                .set_error(format!("Failed to open diff pair: {err:#}"));
+        }
+    })
+    .with_initial_cursor(initial_cursor)
+    .with_delete_callback(|cx, meta| {
+        cx.editor.close_diff_pair(meta.id);
+        Some(build_diff_pair_items(cx.editor))
+    })
+    .with_refresh_callback(|cx, meta| {
+        if let Err(err) = cx.editor.refresh_diff_pair(meta.id) {
+            cx.editor
+                .set_error(format!("Cannot refresh diff pair: {err:#}"));
+            return None;
+        }
+        cx.editor.set_status("Diff pair refreshed");
+        Some(build_diff_pair_items(cx.editor))
+    })
+    .with_preview(|editor, meta| {
+        if let Some(doc) = editor.documents.get(&meta.preview_doc_id) {
+            let lines = meta
+                .preview_line
+                .or_else(|| {
+                    doc.selections().values().next().map(|selection| {
+                        selection.primary().cursor_line(doc.text().slice(..))
+                    })
+                })
+                .map(|line| (line, line));
+            Some((meta.preview_doc_id.into(), lines))
+        } else if !meta.working_path.as_os_str().is_empty() && meta.working_path.exists() {
+            Some((meta.working_path.as_path().into(), None))
+        } else {
+            None
+        }
+    });
+
+    Some(picker)
+}
+
+pub fn diff_pair_picker(cx: &mut Context) {
+    match make_diff_pair_picker(cx.editor) {
+        Some(picker) => cx.push_layer(Box::new(overlaid(picker))),
+        None => cx.editor.set_status("No diff pairs"),
+    }
+}
+
+pub fn diff_last_pair(cx: &mut Context) {
+    cx.editor.prune_dead_diff_pairs();
+    let active = cx.editor.diff.active_pair_id(cx.editor.tree.focus);
+    let target = match active {
+        Some(active_id) => cx
+            .editor
+            .diff
+            .pairs
+            .iter()
+            .find(|pair| pair.id != active_id)
+            .map(|pair| pair.id),
+        None => cx.editor.diff.pairs.first().map(|pair| pair.id),
+    };
+    let Some(pair_id) = target else {
+        cx.editor.set_status(if active.is_some() {
+            "No other diff pair"
+        } else {
+            "No diff pairs"
+        });
+        return;
+    };
+    if let Err(err) = cx.editor.open_diff_pair(pair_id) {
+        cx.editor
+            .set_error(format!("Failed to switch diff pair: {err:#}"));
+    }
+}
+
+fn cycle_diff_pair(editor: &mut Editor, direction: Direction) {
+    editor.prune_dead_diff_pairs();
+    if editor.diff.pairs.len() <= 1 {
+        editor.set_status("No other diff pair");
+        return;
+    }
+    let mut ids: Vec<_> = editor.diff.pairs.iter().map(|pair| pair.id).collect();
+    ids.sort_by_key(|id| id.0);
+    let current = editor.diff.active_pair_id(editor.tree.focus);
+    let current_idx = current
+        .and_then(|id| ids.iter().position(|&other| other == id))
+        .unwrap_or(0);
+    let next_idx = match direction {
+        Direction::Forward => (current_idx + 1) % ids.len(),
+        Direction::Backward => (current_idx + ids.len() - 1) % ids.len(),
+    };
+    let target_id = ids[next_idx];
+    if let Err(err) = editor.open_diff_pair(target_id) {
+        editor.set_error(format!("Failed to switch diff pair: {err:#}"));
     }
 }
 

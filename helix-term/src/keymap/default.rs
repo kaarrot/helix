@@ -252,7 +252,6 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "f" => merge_finish,
                 "v" => diff_toggle_split_view,
                 "s" => diff_toggle_sync_scroll,
-                "l" => diff_pair_picker,
                 "'" => diff_last_pair,
                 "r" => diff_reset,
                 "u" => diff_refresh,

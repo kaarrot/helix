@@ -555,7 +555,6 @@ impl MappableCommand {
         close_diff_or_merge_view, "Close diff or merge view",
         diff_toggle_split_view, "Toggle between single-pane and side-by-side diff, or restore a parked diff pair",
         diff_toggle_sync_scroll, "Toggle synchronized scrolling in split diff",
-        diff_pair_picker, "Open diff pair picker",
         diff_last_pair, "Switch to the last diff pair",
         diff_reset, "Reset diff base to HEAD",
         diff_refresh, "Refresh the current diff or merge comparison",
@@ -3209,63 +3208,7 @@ fn file_explorer_in_current_directory(cx: &mut Context) {
 }
 
 fn buffer_picker(cx: &mut Context) {
-    let current = view!(cx.editor).doc;
-
-    struct BufferMeta {
-        id: DocumentId,
-        name: String,
-        is_modified: bool,
-        is_current: bool,
-        focused_at: std::time::Instant,
-    }
-
-    let new_meta = |doc: &Document| BufferMeta {
-        id: doc.id(),
-        name: doc.display_name().into_owned(),
-        is_modified: doc.is_modified(),
-        is_current: doc.id() == current,
-        focused_at: doc.focused_at,
-    };
-
-    let mut items = cx
-        .editor
-        .documents
-        .values()
-        .filter(|doc| doc.id() == current || !doc.is_virtual_base)
-        .map(new_meta)
-        .collect::<Vec<BufferMeta>>();
-
-    // mru
-    items.sort_unstable_by_key(|item| std::cmp::Reverse(item.focused_at));
-
-    let columns = [
-        PickerColumn::new("id", |meta: &BufferMeta, _| meta.id.to_string().into()),
-        PickerColumn::new("flags", |meta: &BufferMeta, _| {
-            let mut flags = String::new();
-            if meta.is_modified {
-                flags.push('+');
-            }
-            if meta.is_current {
-                flags.push('*');
-            }
-            flags.into()
-        }),
-        PickerColumn::new("path", |meta: &BufferMeta, _| meta.name.clone().into()),
-    ];
-    let initial_cursor = if items.len() <= 1 { 0 } else { 1 };
-    let picker = Picker::new(columns, 2, items, (), |cx, meta, action| {
-        cx.editor.switch(meta.id, action);
-    })
-    .with_initial_cursor(initial_cursor)
-    .with_preview(|editor, meta| {
-        let doc = &editor.documents.get(&meta.id)?;
-        let lines = doc.selections().values().next().map(|selection| {
-            let cursor_line = selection.primary().cursor_line(doc.text().slice(..));
-            (cursor_line, cursor_line)
-        });
-        Some((meta.id.into(), lines))
-    });
-    cx.push_layer(Box::new(overlaid(picker)));
+    diff::merged_buffer_picker(cx);
 }
 
 fn jumplist_picker(cx: &mut Context) {

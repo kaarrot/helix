@@ -2103,13 +2103,18 @@ async fn switching_between_multiple_diff_pairs_in_place() -> anyhow::Result<()> 
     assert!(harness.send_keys(&mut app, "[F").await?);
     assert_eq!(main_diff_state(&app).base_doc_id, c_id);
 
-    // `<space>ml` opens the MRU picker pre-selected on the previous pair (Pair 1).
-    assert!(harness.send_keys(&mut app, "<space>ml<ret>").await?);
+    // `<space>b<ret>` opens the merged MRU picker pre-selected on Pair 1 (skipping Pair 2's own buffers).
+    assert!(harness.send_keys(&mut app, "<space>b<ret>").await?);
     assert_eq!(main_diff_state(&app).base_doc_id, a_id);
     assert_eq!(main_diff_state(&app).working_doc_id, b_id);
 
-    // `<space>ml` + `<C-x>` deletes the selected pair (Pair 2) from the registry.
-    assert!(harness.send_keys(&mut app, "<space>ml<C-x><esc>").await?);
+    // `<space>b` can filter directly to a comparison by its `id` column (`%id d2` = Pair 2).
+    assert!(harness.send_keys(&mut app, "<space>b%id d2<ret>").await?);
+    assert_eq!(main_diff_state(&app).base_doc_id, c_id);
+    assert_eq!(main_diff_state(&app).working_doc_id, d_id);
+
+    // `<space>mq` closes Pair 2 and removes it from the registry, leaving Pair 1.
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
     assert_eq!(app.editor.diff.pairs.len(), 1);
     assert_eq!(app.editor.diff.pairs[0].id, pair1.pair_id.unwrap());
 
@@ -2962,7 +2967,7 @@ async fn leaving_a_diff_against_an_older_commit_goes_back_to_head() -> anyhow::R
 
 /// A parked `HEAD` comparison keeps its original snapshot and is flagged
 /// stale once `HEAD` moves on, until the user explicitly refreshes it
-/// (`<space>mu` or `<C-r>` inside `<space>ml`).
+/// (`<space>mu`).
 #[tokio::test(flavor = "multi_thread")]
 async fn parked_head_diff_marks_stale_on_new_commit_and_refreshes_explicitly() -> anyhow::Result<()>
 {
@@ -2998,9 +3003,11 @@ async fn parked_head_diff_marks_stale_on_new_commit_and_refreshes_explicitly() -
         .comparison_label(restored.working_view_id)
         .contains("STALE"));
 
-    // Park again and refresh directly from `<space>ml` with `<C-r>`.
+    // Park again, reopen via merged `<space>b<ret>`, then refresh explicitly with `<space>mu`.
     open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
-    assert!(harness.send_keys(&mut app, "<space>ml<C-r><ret>").await?);
+    assert!(harness.send_keys(&mut app, "<space>b<ret>").await?);
+    assert!(main_diff_state(&app).stale);
+    assert!(harness.send_keys(&mut app, "<space>mu").await?);
     let refreshed = main_diff_state(&app);
     assert!(!refreshed.stale);
     assert_ne!(refreshed.base_doc_id, before.base_doc_id);

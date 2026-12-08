@@ -271,12 +271,6 @@ pub struct Picker<T: 'static + Send + Sync, D: 'static> {
     dynamic_query_handler: Option<Sender<DynamicQueryChange>>,
     /// One-shot predicate to pre-select a matching item once items are loaded.
     pre_select_fn: Option<Box<dyn Fn(&T) -> bool + Send>>,
-    /// Optional delete handler triggered on `Ctrl-x`; returns the updated list
-    /// of items (empty closes the picker).
-    delete_fn: Option<Box<dyn Fn(&mut Context, &T) -> Option<Vec<T>>>>,
-    /// Optional refresh handler triggered on `Ctrl-r`; returns the updated list
-    /// of items to re-display in place.
-    refresh_fn: Option<Box<dyn Fn(&mut Context, &T) -> Option<Vec<T>>>>,
 }
 
 impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
@@ -403,29 +397,11 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             preview_highlight_handler: PreviewHighlightHandler::<T, D>::default().spawn(),
             dynamic_query_handler: None,
             pre_select_fn: None,
-            delete_fn: None,
-            refresh_fn: None,
         }
     }
 
     pub fn with_pre_select(mut self, f: impl Fn(&T) -> bool + Send + 'static) -> Self {
         self.pre_select_fn = Some(Box::new(f));
-        self
-    }
-
-    pub fn with_delete_callback(
-        mut self,
-        f: impl Fn(&mut Context, &T) -> Option<Vec<T>> + 'static,
-    ) -> Self {
-        self.delete_fn = Some(Box::new(f));
-        self
-    }
-
-    pub fn with_refresh_callback(
-        mut self,
-        f: impl Fn(&mut Context, &T) -> Option<Vec<T>> + 'static,
-    ) -> Self {
-        self.refresh_fn = Some(Box::new(f));
         self
     }
 
@@ -1214,44 +1190,6 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
             }
             ctrl!('t') => {
                 self.toggle_preview();
-            }
-            ctrl!('x') if self.delete_fn.is_some() => {
-                let remaining = {
-                    let delete_fn = self.delete_fn.as_ref().unwrap();
-                    self.selection().and_then(|option| delete_fn(ctx, option))
-                };
-                if let Some(remaining) = remaining {
-                    if remaining.is_empty() {
-                        return close_fn(self);
-                    }
-                    self.replace_options(remaining);
-                    self.matcher.tick(10);
-                    let max_idx = self
-                        .matcher
-                        .snapshot()
-                        .matched_item_count()
-                        .saturating_sub(1);
-                    self.cursor = self.cursor.min(max_idx);
-                }
-            }
-            ctrl!('r') if self.refresh_fn.is_some() => {
-                let updated = {
-                    let refresh_fn = self.refresh_fn.as_ref().unwrap();
-                    self.selection().and_then(|option| refresh_fn(ctx, option))
-                };
-                if let Some(updated) = updated {
-                    if updated.is_empty() {
-                        return close_fn(self);
-                    }
-                    self.replace_options(updated);
-                    self.matcher.tick(10);
-                    let max_idx = self
-                        .matcher
-                        .snapshot()
-                        .matched_item_count()
-                        .saturating_sub(1);
-                    self.cursor = self.cursor.min(max_idx);
-                }
             }
             _ => {
                 self.prompt_handle_event(event, ctx);

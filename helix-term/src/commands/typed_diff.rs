@@ -359,30 +359,3 @@ pub(crate) fn diff_files(
         Ok(())
     }
 }
-
-pub fn diff_list(
-    cx: &mut compositor::Context,
-    _args: Args,
-    event: PromptEvent,
-) -> anyhow::Result<()> {
-    if event != PromptEvent::Validate {
-        return Ok(());
-    }
-    cx.editor.prune_dead_diff_pairs();
-    if cx.editor.diff.pairs.is_empty() {
-        cx.editor.set_status("No diff pairs");
-        return Ok(());
-    }
-    cx.jobs.callback(async move {
-        Ok(job::Callback::EditorCompositor(Box::new(
-            move |editor: &mut Editor, compositor: &mut Compositor| {
-                if let Some(picker) = diff::make_diff_pair_picker(editor) {
-                    compositor.push(Box::new(ui::overlay::overlaid(picker)));
-                } else {
-                    editor.set_status("No diff pairs");
-                }
-            },
-        )))
-    });
-    Ok(())
-}

@@ -120,6 +120,7 @@ pub struct DiffPair {
     pub active_side: DiffSide,
     pub base_cursor: Option<usize>,
     pub working_cursor: Option<usize>,
+    pub last_used: std::time::Instant,
 }
 
 impl DiffPair {

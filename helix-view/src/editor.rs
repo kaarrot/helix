@@ -3703,12 +3703,16 @@ impl Editor {
                     .position(|pair| pair.matches_state(&state))
             });
 
+        let now = std::time::Instant::now();
+        let mut replaced_state = None;
         let pair_id = if let Some(idx) = existing_idx {
             let mut pair = self.diff.pairs.remove(idx);
             let id = pair.id;
+            replaced_state = Some(pair.state.clone());
             state.pair_id = Some(id);
             pair.state = state.clone();
             pair.split = state.is_split();
+            pair.last_used = now;
             self.diff.pairs.insert(0, pair);
             id
         } else {
@@ -3723,6 +3727,7 @@ impl Editor {
                     active_side: DiffSide::Working,
                     base_cursor: None,
                     working_cursor: None,
+                    last_used: now,
                 },
             );
             self.evict_excess_diff_pairs();
@@ -3743,8 +3748,24 @@ impl Editor {
             .get_mut(&state.working_doc_id)
             .unwrap()
             .set_view_diff(state.working_view_id, working_handle);
+        let new_base_doc_id = state.base_doc_id;
+        let new_working_doc_id = state.working_doc_id;
         self.diff.views.insert(state.base_view_id, state.clone());
         self.diff.views.insert(state.working_view_id, state);
+        if let Some(old_state) = replaced_state {
+            if old_state.base_doc_id != new_base_doc_id
+                && old_state.close_base_doc_on_close
+                && !self.diff_document_is_referenced(old_state.base_doc_id)
+            {
+                let _ = self.close_document(old_state.base_doc_id, true);
+            }
+            if old_state.working_doc_id != new_working_doc_id
+                && old_state.close_working_doc_on_close
+                && !self.diff_document_is_referenced(old_state.working_doc_id)
+            {
+                let _ = self.close_document(old_state.working_doc_id, true);
+            }
+        }
         self.refresh_diff_virtual_rows();
     }
 
@@ -4697,11 +4718,13 @@ impl Editor {
                     .position(|pair| pair.matches_state(&state))
             });
 
+        let now = std::time::Instant::now();
         if let Some(idx) = existing_idx {
             let mut pair = self.diff.pairs.remove(idx);
             pair.state = state;
             pair.split = pair.state.is_split();
             pair.active_side = active_side;
+            pair.last_used = now;
             if base_cursor.is_some() {
                 pair.base_cursor = base_cursor;
             }
@@ -4722,6 +4745,7 @@ impl Editor {
                     active_side,
                     base_cursor,
                     working_cursor,
+                    last_used: now,
                 },
             );
             self.evict_excess_diff_pairs();
@@ -4997,6 +5021,7 @@ impl Editor {
 
         if let Some(saved) = self.diff.pair_mut(pair_id) {
             saved.active_side = pair.active_side;
+            saved.last_used = std::time::Instant::now();
         }
         self.refresh_comparison_state();
         Ok(())

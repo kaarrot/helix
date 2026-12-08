@@ -1716,16 +1716,24 @@ fn set_checked_range(editor: &mut Editor, range: DiffRange) -> bool {
     }
 }
 
-pub(crate) struct DiffPairMeta {
-    id: helix_view::diff_view::DiffPairId,
+enum BufferPickerKind {
+    Buffer(DocumentId),
+    DiffPair {
+        id: helix_view::diff_view::DiffPairId,
+        preview_doc_id: DocumentId,
+        working_path: PathBuf,
+        preview_line: Option<usize>,
+    },
+}
+
+struct BufferPickerItem {
+    id_label: String,
+    flags: String,
+    name: String,
     is_active: bool,
-    is_split: bool,
-    is_stale: bool,
-    kind: &'static str,
-    label: String,
-    preview_doc_id: DocumentId,
-    working_path: PathBuf,
-    preview_line: Option<usize>,
+    is_active_pair_member: bool,
+    last_used: std::time::Instant,
+    kind: BufferPickerKind,
 }
 
 fn format_diff_pair_label(editor: &Editor, pair: &helix_view::diff_view::DiffPair) -> String {
@@ -1754,7 +1762,10 @@ fn format_diff_pair_label(editor: &Editor, pair: &helix_view::diff_view::DiffPai
                 && pair.state.base_path != pair.state.working_path;
             match (&pair.state.target_ref, renamed) {
                 (Some(target), true) => {
-                    format!("{}..{}  {rel_base} → {rel_working}", pair.state.base_ref, target)
+                    format!(
+                        "{}..{}  {rel_base} → {rel_working}",
+                        pair.state.base_ref, target
+                    )
                 }
                 (Some(target), false) => {
                     format!("{}..{}  {rel_working}", pair.state.base_ref, target)
@@ -1770,117 +1781,146 @@ fn format_diff_pair_label(editor: &Editor, pair: &helix_view::diff_view::DiffPai
     }
 }
 
-fn build_diff_pair_items(editor: &mut Editor) -> Vec<DiffPairMeta> {
-    use helix_view::diff_view::DiffViewSource;
+pub(crate) fn merged_buffer_picker(cx: &mut Context) {
+    cx.editor.prune_dead_diff_pairs();
+    cx.editor.refresh_comparison_state();
 
-    editor.prune_dead_diff_pairs();
-    editor.refresh_comparison_state();
-    let active_pair = editor.diff.active_pair_id(editor.tree.focus);
+    let focused_view = view!(cx.editor).id;
+    let current_doc = view!(cx.editor).doc;
+    let active_diff = cx.editor.diff.views.get(&focused_view).cloned();
+    let active_pair_id = active_diff.as_ref().and_then(|state| state.pair_id);
 
-    editor
-        .diff
-        .pairs
-        .iter()
-        .map(|pair| {
-            let preview_line = pair.working_cursor.and_then(|pos| {
-                let doc = editor.document(pair.state.working_doc_id)?;
-                let text = doc.text();
-                Some(text.char_to_line(pos.min(text.len_chars())))
-            });
-            let mut label = format_diff_pair_label(editor, pair);
-            if pair.state.stale {
-                label.push_str(" [stale]");
+    let mut items: Vec<BufferPickerItem> = cx
+        .editor
+        .documents
+        .values()
+        .filter(|doc| {
+            !doc.is_virtual_base || (active_pair_id.is_none() && doc.id() == current_doc)
+        })
+        .map(|doc| {
+            let is_active = active_pair_id.is_none() && doc.id() == current_doc;
+            let is_active_pair_member = active_diff
+                .as_ref()
+                .is_some_and(|state| state.base_doc_id == doc.id() || state.working_doc_id == doc.id());
+            let mut flags = String::new();
+            if doc.is_modified() {
+                flags.push('+');
             }
-            DiffPairMeta {
+            if is_active {
+                flags.push('*');
+            }
+            BufferPickerItem {
+                id_label: doc.id().to_string(),
+                flags,
+                name: doc.display_name().into_owned(),
+                is_active,
+                is_active_pair_member,
+                last_used: doc.focused_at,
+                kind: BufferPickerKind::Buffer(doc.id()),
+            }
+        })
+        .collect();
+
+    for pair in &cx.editor.diff.pairs {
+        let is_active = Some(pair.id) == active_pair_id;
+        let mut flags = String::with_capacity(3);
+        if is_active {
+            flags.push('*');
+        }
+        flags.push(if pair.split { 's' } else { 'i' });
+        if pair.state.stale {
+            flags.push('!');
+        }
+        let mut name = format_diff_pair_label(cx.editor, pair);
+        if pair.state.stale {
+            name.push_str(" [stale]");
+        }
+        let preview_line = pair.working_cursor.and_then(|pos| {
+            let doc = cx.editor.document(pair.state.working_doc_id)?;
+            let text = doc.text();
+            Some(text.char_to_line(pos.min(text.len_chars())))
+        });
+        items.push(BufferPickerItem {
+            id_label: format!("d{}", pair.id.0),
+            flags,
+            name,
+            is_active,
+            is_active_pair_member: false,
+            last_used: pair.last_used,
+            kind: BufferPickerKind::DiffPair {
                 id: pair.id,
-                is_active: Some(pair.id) == active_pair,
-                is_split: pair.split,
-                is_stale: pair.state.stale,
-                kind: match pair.state.source {
-                    DiffViewSource::Buffers => "buf",
-                    DiffViewSource::Git => "git",
-                },
-                label,
                 preview_doc_id: pair.state.working_doc_id,
                 working_path: pair.state.working_path.clone(),
                 preview_line,
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn make_diff_pair_picker(editor: &mut Editor) -> Option<Picker<DiffPairMeta, ()>> {
-    let items = build_diff_pair_items(editor);
-    if items.is_empty() {
-        return None;
+            },
+        });
     }
 
-    let initial_cursor = if items.len() > 1 && items[0].is_active {
-        1
-    } else {
-        0
-    };
+    // Active entry first, then MRU across both buffers and comparisons.
+    items.sort_unstable_by_key(|item| std::cmp::Reverse((item.is_active, item.last_used)));
+
+    let initial_cursor = items
+        .iter()
+        .position(|item| !item.is_active && !item.is_active_pair_member)
+        .unwrap_or(if items.len() <= 1 { 0 } else { 1 }) as u32;
 
     let columns = [
-        PickerColumn::new("flags", |meta: &DiffPairMeta, _| {
-            let mut flags = String::with_capacity(3);
-            flags.push(if meta.is_active { '*' } else { ' ' });
-            flags.push(if meta.is_split { 's' } else { 'i' });
-            if meta.is_stale {
-                flags.push('!');
-            }
-            flags.into()
+        PickerColumn::new("id", |meta: &BufferPickerItem, _| {
+            meta.id_label.clone().into()
         }),
-        PickerColumn::new("kind", |meta: &DiffPairMeta, _| meta.kind.into()),
-        PickerColumn::new("pair", |meta: &DiffPairMeta, _| meta.label.clone().into()),
+        PickerColumn::new("flags", |meta: &BufferPickerItem, _| {
+            meta.flags.clone().into()
+        }),
+        PickerColumn::new("path", |meta: &BufferPickerItem, _| {
+            meta.name.clone().into()
+        }),
     ];
 
-    let picker = Picker::new(columns, 2, items, (), |cx, meta, _action| {
-        if let Err(err) = cx.editor.open_diff_pair(meta.id) {
-            cx.editor
-                .set_error(format!("Failed to open diff pair: {err:#}"));
+    let picker = Picker::new(columns, 2, items, (), |cx, meta, action| match meta.kind {
+        BufferPickerKind::Buffer(doc_id) => {
+            cx.editor.switch(doc_id, action);
+        }
+        BufferPickerKind::DiffPair { id, .. } => {
+            if let Err(err) = cx.editor.open_diff_pair(id) {
+                cx.editor
+                    .set_error(format!("Failed to open diff pair: {err:#}"));
+            }
         }
     })
     .with_initial_cursor(initial_cursor)
-    .with_delete_callback(|cx, meta| {
-        cx.editor.close_diff_pair(meta.id);
-        Some(build_diff_pair_items(cx.editor))
-    })
-    .with_refresh_callback(|cx, meta| {
-        if let Err(err) = cx.editor.refresh_diff_pair(meta.id) {
-            cx.editor
-                .set_error(format!("Cannot refresh diff pair: {err:#}"));
-            return None;
+    .with_preview(|editor, meta| match &meta.kind {
+        BufferPickerKind::Buffer(doc_id) => {
+            let doc = editor.documents.get(doc_id)?;
+            let lines = doc.selections().values().next().map(|selection| {
+                let cursor_line = selection.primary().cursor_line(doc.text().slice(..));
+                (cursor_line, cursor_line)
+            });
+            Some(((*doc_id).into(), lines))
         }
-        cx.editor.set_status("Diff pair refreshed");
-        Some(build_diff_pair_items(cx.editor))
-    })
-    .with_preview(|editor, meta| {
-        if let Some(doc) = editor.documents.get(&meta.preview_doc_id) {
-            let lines = meta
-                .preview_line
-                .or_else(|| {
-                    doc.selections().values().next().map(|selection| {
-                        selection.primary().cursor_line(doc.text().slice(..))
+        BufferPickerKind::DiffPair {
+            preview_doc_id,
+            working_path,
+            preview_line,
+            ..
+        } => {
+            if let Some(doc) = editor.documents.get(preview_doc_id) {
+                let lines = (*preview_line)
+                    .or_else(|| {
+                        doc.selections().values().next().map(|selection| {
+                            selection.primary().cursor_line(doc.text().slice(..))
+                        })
                     })
-                })
-                .map(|line| (line, line));
-            Some((meta.preview_doc_id.into(), lines))
-        } else if !meta.working_path.as_os_str().is_empty() && meta.working_path.exists() {
-            Some((meta.working_path.as_path().into(), None))
-        } else {
-            None
+                    .map(|line| (line, line));
+                Some(((*preview_doc_id).into(), lines))
+            } else if !working_path.as_os_str().is_empty() && working_path.exists() {
+                Some((working_path.as_path().into(), None))
+            } else {
+                None
+            }
         }
     });
 
-    Some(picker)
-}
-
-pub fn diff_pair_picker(cx: &mut Context) {
-    match make_diff_pair_picker(cx.editor) {
-        Some(picker) => cx.push_layer(Box::new(overlaid(picker))),
-        None => cx.editor.set_status("No diff pairs"),
-    }
+    cx.push_layer(Box::new(overlaid(picker)));
 }
 
 pub fn diff_last_pair(cx: &mut Context) {

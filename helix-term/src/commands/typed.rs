@@ -4294,17 +4294,6 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         },
     },
     TypableCommand {
-        name: "diff-list",
-        aliases: &["dl"],
-        doc: "Open the picker of active and parked diff pairs in this session.",
-        fun: typed_diff::diff_list,
-        completer: CommandCompleter::none(),
-        signature: Signature {
-            positionals: (0, Some(0)),
-            ..Signature::DEFAULT
-        },
-    },
-    TypableCommand {
         name: "diff-files",
         aliases: &["df"],
         doc: "Show a one-off picker comparing REF with the working tree, without changing the space+g range.",

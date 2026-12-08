@@ -1784,12 +1784,11 @@ async fn open_other(
     Ok(())
 }
 
-/// Going to another file with the working pane of a split diff takes the diff
-/// apart. Jumping back to the file used to leave it a plain buffer, to be
-/// diffed again from the top with `<space>g`. It brings the diff back instead,
-/// around the same view, so the place in the file is not lost.
+/// Going to another file from a split diff parks the pair and collapses the
+/// split to full width. Returning via `<C-o>` opens the plain buffer, and
+/// `<space>mv` restores the parked split diff with its cursor intact.
 #[tokio::test(flavor = "multi_thread")]
-async fn jumping_back_to_a_split_diff_restores_it() -> anyhow::Result<()> {
+async fn leaving_split_diff_opens_plain_and_space_m_v_restores_it() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let mut app = AppBuilder::new()
@@ -1800,26 +1799,29 @@ async fn jumping_back_to_a_split_diff_restores_it() -> anyhow::Result<()> {
     open_changed_file_diff(&mut app, &mut harness, true).await?;
     assert!(harness.send_keys(&mut app, "40gg").await?);
     let before = main_diff_state(&app);
-    let working_view = before.working_view_id;
-    assert_eq!(app.editor.tree.focus, working_view);
+    assert_eq!(app.editor.tree.focus, before.working_view_id);
 
     open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
     assert!(app.editor.diff.views.is_empty());
     assert_eq!(app.editor.tree.views().count(), 1);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
 
+    // Jumping back opens the plain buffer (no surprise auto-split).
     assert!(harness.send_keys(&mut app, "<C-o>").await?);
+    assert!(app.editor.diff.views.is_empty());
+    assert_eq!(app.editor.tree.views().count(), 1);
+    assert_current_doc_path(&app, &repo.file("tracked.txt"));
+
+    // `<space>mv` restores the parked split diff at the saved cursor line.
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     assert_eq!(app.editor.diff.views.len(), 2, "the diff should be back");
     assert_eq!(app.editor.tree.views().count(), 2);
-    assert_eq!(
-        app.editor.tree.focus, working_view,
-        "the view the user was in keeps the focus"
-    );
     let diff_state = main_diff_state(&app);
     assert!(diff_state.base_view_id != diff_state.working_view_id);
-    assert_eq!(diff_state.working_view_id, working_view);
+    assert_eq!(app.editor.tree.focus, diff_state.working_view_id);
     assert_eq!(diff_state.working_doc_id, before.working_doc_id);
     assert_eq!(
-        app.editor.tree.get(working_view).doc,
+        app.editor.tree.get(diff_state.working_view_id).doc,
         before.working_doc_id,
         "the working pane shows the file again"
     );
@@ -1829,14 +1831,14 @@ async fn jumping_back_to_a_split_diff_restores_it() -> anyhow::Result<()> {
     );
     assert!(
         app.editor.tree.get(diff_state.base_view_id).area.x
-            < app.editor.tree.get(working_view).area.x,
+            < app.editor.tree.get(diff_state.working_view_id).area.x,
         "the base pane sits on the left"
     );
     assert!(app
         .editor
         .document(diff_state.working_doc_id)
         .unwrap()
-        .char_diff_enabled_for_view(working_view));
+        .char_diff_enabled_for_view(diff_state.working_view_id));
     assert_eq!(
         current_cursor_line(&app),
         39,
@@ -1849,10 +1851,10 @@ async fn jumping_back_to_a_split_diff_restores_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The jump out of a restored diff takes it apart again, as the first one did,
-/// and the next jump back finds it once more.
+/// A diff can be parked repeatedly when navigating away and restored with
+/// `<space>m'` from any plain buffer.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_diff_can_be_left_and_restored_by_jumping_back_and_forth() -> anyhow::Result<()> {
+async fn a_diff_can_be_left_and_restored_repeatedly() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let other = repo.file("other.txt");
@@ -1863,18 +1865,20 @@ async fn a_diff_can_be_left_and_restored_by_jumping_back_and_forth() -> anyhow::
 
     open_changed_file_diff(&mut app, &mut harness, true).await?;
     open_other(&mut app, &mut harness, &other).await?;
-    assert!(harness.send_keys(&mut app, "<C-o>").await?);
-    assert_eq!(app.editor.diff.views.len(), 2);
-
-    assert!(harness.send_keys(&mut app, "<C-i>").await?);
-    assert_current_doc_path(&app, &other);
-    assert!(
-        app.editor.diff.views.is_empty(),
-        "a jump to another file ended the diff only in the view it was left from"
-    );
+    assert!(app.editor.diff.views.is_empty());
     assert_eq!(app.editor.tree.views().count(), 1);
 
-    assert!(harness.send_keys(&mut app, "<C-o>").await?);
+    assert!(harness.send_keys(&mut app, "<space>m'").await?);
+    assert_eq!(app.editor.diff.views.len(), 2);
+    assert_eq!(app.editor.tree.views().count(), 2);
+    assert_current_doc_path(&app, &repo.file("tracked.txt"));
+
+    open_other(&mut app, &mut harness, &other).await?;
+    assert_current_doc_path(&app, &other);
+    assert!(app.editor.diff.views.is_empty());
+    assert_eq!(app.editor.tree.views().count(), 1);
+
+    assert!(harness.send_keys(&mut app, "<space>m'").await?);
     assert_eq!(app.editor.diff.views.len(), 2);
     assert_eq!(app.editor.tree.views().count(), 2);
     assert_current_doc_path(&app, &repo.file("tracked.txt"));
@@ -1885,7 +1889,7 @@ async fn a_diff_can_be_left_and_restored_by_jumping_back_and_forth() -> anyhow::
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn jumping_back_to_a_single_pane_diff_restores_it() -> anyhow::Result<()> {
+async fn restoring_a_single_pane_diff_keeps_inline_mode() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let mut app = AppBuilder::new()
@@ -1899,7 +1903,7 @@ async fn jumping_back_to_a_single_pane_diff_restores_it() -> anyhow::Result<()> 
     open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
     assert!(app.editor.diff.views.is_empty());
 
-    assert!(harness.send_keys(&mut app, "<C-o>").await?);
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     assert_eq!(app.editor.tree.views().count(), 1);
     assert_eq!(app.editor.tree.focus, view);
     let diff_state = main_diff_state(&app);
@@ -1910,11 +1914,11 @@ async fn jumping_back_to_a_single_pane_diff_restores_it() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Only the diff a view was last taken out of is worth jumping back to. One
-/// opened or closed since is the user's newer choice, which a jump back must
-/// not undo.
+/// Reopening the same diff updates its single pair entry rather than creating
+/// duplicates; closing an unrelated split preserves parked pairs; `<space>mq`
+/// explicitly removes the pair.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_diff_opened_or_closed_since_is_not_brought_back() -> anyhow::Result<()> {
+async fn diff_pair_lifecycle_dedupes_reopens_and_closes_explicitly() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let tracked = repo.file("tracked.txt");
@@ -1923,21 +1927,27 @@ async fn a_diff_opened_or_closed_since_is_not_brought_back() -> anyhow::Result<(
 
     open_changed_file_diff(&mut app, &mut harness, true).await?;
     open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
-    assert_eq!(app.editor.diff.suspended.len(), 1);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
 
-    // Diffing the file again from where the view is, ...
+    // Reopening the same comparison inline updates the existing pair entry.
     app.editor.open_diff_view(&tracked, "HEAD", Some(false))?;
-    assert!(app.editor.diff.suspended.is_empty());
-    // ... and leaving that, is a diff of its own to jump back to.
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+    assert!(!app.editor.diff.pairs[0].split);
     open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
-    assert_eq!(app.editor.diff.suspended.len(), 1);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
 
-    // Closing the view ends it. The split takes the focus, so go back to
-    // the view that was left before closing it.
+    // Closing a plain view does not drop parked diff pairs.
     assert!(harness.send_keys(&mut app, ":vsplit<ret>").await?);
-    assert_eq!(app.editor.diff.suspended.len(), 1);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
     assert!(harness.send_keys(&mut app, "<C-w>h<C-w>q").await?);
-    assert!(app.editor.diff.suspended.is_empty());
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+
+    // Restoring and closing with `<space>mq` removes the pair from the registry.
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
+    assert_eq!(app.editor.diff.views.len(), 1);
+    assert!(harness.send_keys(&mut app, "<space>mq").await?);
+    assert!(app.editor.diff.views.is_empty());
+    assert!(app.editor.diff.pairs.is_empty());
 
     assert!(harness.send_keys(&mut app, "<C-w>o").await?);
     harness.close(&mut app).await?;
@@ -1945,7 +1955,8 @@ async fn a_diff_opened_or_closed_since_is_not_brought_back() -> anyhow::Result<(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ordinary_buffer_navigation_restores_diff() -> anyhow::Result<()> {
+async fn ordinary_buffer_navigation_opens_plain_buffer_and_space_m_v_restores_diff(
+) -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let tracked = repo.file("tracked.txt");
@@ -1953,28 +1964,35 @@ async fn ordinary_buffer_navigation_restores_diff() -> anyhow::Result<()> {
     let mut harness = AppTestHarness::new();
 
     for split in [false, true] {
-        for (keys, line) in [
-            ("ga", 39),
-            (":o tracked.txt<ret>", 0),
-            (":o tracked.txt:17<ret>", 16),
-            ("<space>btracked<ret>", 39),
-            ("gn", 39),
-            ("2gp", 39),
-            (":bc<ret>", 39),
+        for keys in [
+            "ga",
+            ":o tracked.txt<ret>",
+            ":o tracked.txt:17<ret>",
+            "<space>btracked<ret>",
+            "gn",
+            "gp",
+            ":bc<ret>",
         ] {
             app.editor.open_diff_view(&tracked, "HEAD", Some(split))?;
             assert!(harness.send_keys(&mut app, "40gg").await?);
             let before = main_diff_state(&app);
             open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
             assert!(app.editor.diff.views.is_empty());
+            assert_eq!(app.editor.tree.views().count(), 1);
 
+            // Ordinary navigation always opens the plain buffer full-width.
             assert!(harness.send_keys(&mut app, keys).await?);
+            assert!(app.editor.diff.views.is_empty(), "{keys}");
+            assert_eq!(app.editor.tree.views().count(), 1, "{keys}");
+            assert_current_doc_path(&app, &tracked);
+
+            // `<space>mv` restores the parked diff pair cleanly.
+            assert!(harness.send_keys(&mut app, "<space>mv").await?);
             let restored = main_diff_state(&app);
             assert_eq!(restored.working_doc_id, before.working_doc_id, "{keys}");
-            assert_eq!(restored.working_view_id, before.working_view_id, "{keys}");
             assert_eq!(restored.is_split(), split, "{keys}");
-            assert_eq!(current_cursor_line(&app), line, "{keys}");
-            assert!(app.editor.diff.suspended.is_empty(), "{keys}");
+            assert_eq!(current_cursor_line(&app), 39, "{keys}");
+            assert_eq!(app.editor.diff.pairs.len(), 1, "{keys}");
         }
     }
 
@@ -1983,8 +2001,12 @@ async fn ordinary_buffer_navigation_restores_diff() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Leaving from the left (base) pane behaves symmetrically with leaving from
+/// the right (working) pane: the partner pane closes so the new buffer opens
+/// full-width, and `<space>mv` restores the split with focus back on base.
 #[tokio::test(flavor = "multi_thread")]
-async fn switching_back_in_the_base_pane_restores_diff() -> anyhow::Result<()> {
+async fn leaving_from_base_pane_collapses_full_width_and_restores_symmetrically(
+) -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let tracked = repo.file("tracked.txt");
@@ -1997,96 +2019,131 @@ async fn switching_back_in_the_base_pane_restores_diff() -> anyhow::Result<()> {
     assert!(harness.send_keys(&mut app, "40gg").await?);
     open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
 
-    assert!(harness.send_keys(&mut app, "ga").await?);
+    // Symmetric collapse: partner pane closed, target file is full-width.
+    assert!(app.editor.diff.views.is_empty());
+    assert_eq!(app.editor.tree.views().count(), 1);
+    assert_current_doc_path(&app, &repo.file("other.txt"));
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     let restored = main_diff_state(&app);
-    assert_eq!(restored.base_view_id, before.base_view_id);
-    assert_eq!(restored.working_view_id, before.working_view_id);
+    assert!(restored.is_split());
+    assert_eq!(app.editor.tree.views().count(), 2);
+    assert_eq!(app.editor.tree.focus, restored.base_view_id);
+    assert_eq!(restored.base_doc_id, before.base_doc_id);
+    assert_eq!(restored.working_doc_id, before.working_doc_id);
     assert_eq!(current_cursor_line(&app), 39);
-    assert!(app.editor.diff.suspended.is_empty());
 
     assert!(harness.send_keys(&mut app, "<C-w>o").await?);
     harness.close(&mut app).await?;
     Ok(())
 }
 
+/// Multiple diff pairs coexist in one session, switch in place reusing the
+/// same split panes, preserve per-pair cursors/active side, and support
+/// `<space>m'`, `]F`/`[F`, and `<space>ml` (including `<C-x>` deletion).
 #[tokio::test(flavor = "multi_thread")]
-async fn returning_both_diff_panes_restores_diff_in_either_order() -> anyhow::Result<()> {
+async fn switching_between_multiple_diff_pairs_in_place() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
-    repo.write_file("third.txt", "third\n")?;
+    let a = repo.file("a.txt");
+    let b = repo.file("b.txt");
+    let c = repo.file("c.txt");
+    let d = repo.file("d.txt");
+    let text = |prefix: &str| {
+        (1..=60)
+            .map(|i| format!("{prefix} line {i}\n"))
+            .collect::<String>()
+    };
+    repo.write_file("a.txt", &text("a"))?;
+    repo.write_file("b.txt", &text("b"))?;
+    repo.write_file("c.txt", &text("c"))?;
+    repo.write_file("d.txt", &text("d"))?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
-    let tracked = repo.file("tracked.txt");
-    let mut app = AppBuilder::new().with_file(&tracked, None).build()?;
+
+    let mut app = AppBuilder::new().with_file(&a, None).build()?;
     let mut harness = AppTestHarness::new();
+    let a_id = app.editor.tree.get(app.editor.tree.focus).doc;
+    let b_id = app.editor.open(&b, Action::Load)?;
+    let c_id = app.editor.open(&c, Action::Load)?;
+    let d_id = app.editor.open(&d, Action::Load)?;
 
-    for base_returns_first in [true, false] {
-        for keys in ["ga", "<C-o>"] {
-            app.editor.open_diff_view(&tracked, "HEAD", Some(true))?;
-            let before = main_diff_state(&app);
-            // This test preserves independent pane positions. Synchronized
-            // comparisons intentionally map the cursor when focus changes.
-            for state in app.editor.diff.views.values_mut() {
-                state.sync_scroll = false;
-            }
-            app.editor.focus(before.base_view_id);
-            assert!(harness.send_keys(&mut app, "20gg").await?);
-            open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
-            app.editor.focus(before.working_view_id);
-            assert!(harness.send_keys(&mut app, "40gg").await?);
-            open_other(&mut app, &mut harness, &repo.file("third.txt")).await?;
+    // Open Pair 1: a <-> b (split), move cursor to line 25 in working pane.
+    app.editor.open_buffer_diff_view(a_id, b_id, Some(true))?;
+    assert!(harness.send_keys(&mut app, "25gg").await?);
+    let pair1 = main_diff_state(&app);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
 
-            let (first, last) = if base_returns_first {
-                (before.base_view_id, before.working_view_id)
-            } else {
-                (before.working_view_id, before.base_view_id)
-            };
-            app.editor.focus(first);
-            assert!(harness.send_keys(&mut app, keys).await?);
-            assert!(app.editor.diff.views.is_empty());
-            assert_eq!(app.editor.diff.suspended.len(), 1);
+    // Open Pair 2: c <-> d (split), move cursor to line 42 in working pane.
+    app.editor.open_buffer_diff_view(c_id, d_id, Some(true))?;
+    assert!(harness.send_keys(&mut app, "42gg").await?);
+    let pair2 = main_diff_state(&app);
+    assert_eq!(app.editor.diff.pairs.len(), 2);
+    assert_eq!(app.editor.tree.views().count(), 2);
 
-            app.editor.focus(last);
-            assert!(harness.send_keys(&mut app, keys).await?);
-            let restored = main_diff_state(&app);
-            assert_eq!(restored.base_view_id, before.base_view_id);
-            assert_eq!(restored.working_view_id, before.working_view_id);
-            assert_eq!(app.editor.tree.views().count(), 2);
-            assert_eq!(app.editor.tree.focus, last);
-            assert!(app.editor.diff.suspended.is_empty());
-            app.editor.focus(before.base_view_id);
-            assert_eq!(current_cursor_line(&app), 19);
-            app.editor.focus(before.working_view_id);
-            assert_eq!(current_cursor_line(&app), 39);
-        }
-    }
+    // `<space>m'` switches back to Pair 1 in place (reusing the same 2 views!).
+    assert!(harness.send_keys(&mut app, "<space>m'").await?);
+    let back1 = main_diff_state(&app);
+    assert_eq!(back1.base_doc_id, a_id);
+    assert_eq!(back1.working_doc_id, b_id);
+    assert_eq!(back1.base_view_id, pair2.base_view_id);
+    assert_eq!(back1.working_view_id, pair2.working_view_id);
+    assert_eq!(app.editor.tree.views().count(), 2);
+    assert_eq!(current_cursor_line(&app), 24);
+
+    // `<space>m'` toggles right back to Pair 2 at line 42.
+    assert!(harness.send_keys(&mut app, "<space>m'").await?);
+    let back2 = main_diff_state(&app);
+    assert_eq!(back2.base_doc_id, c_id);
+    assert_eq!(back2.working_doc_id, d_id);
+    assert_eq!(current_cursor_line(&app), 41);
+
+    // `]F` and `[F` cycle between buffer diff pairs.
+    assert!(harness.send_keys(&mut app, "]F").await?);
+    assert_eq!(main_diff_state(&app).base_doc_id, a_id);
+    assert!(harness.send_keys(&mut app, "[F").await?);
+    assert_eq!(main_diff_state(&app).base_doc_id, c_id);
+
+    // `<space>ml` opens the MRU picker pre-selected on the previous pair (Pair 1).
+    assert!(harness.send_keys(&mut app, "<space>ml<ret>").await?);
+    assert_eq!(main_diff_state(&app).base_doc_id, a_id);
+    assert_eq!(main_diff_state(&app).working_doc_id, b_id);
+
+    // `<space>ml` + `<C-x>` deletes the selected pair (Pair 2) from the registry.
+    assert!(harness.send_keys(&mut app, "<space>ml<C-x><esc>").await?);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+    assert_eq!(app.editor.diff.pairs[0].id, pair1.pair_id.unwrap());
 
     assert!(harness.send_keys(&mut app, "<C-w>o").await?);
     harness.close(&mut app).await?;
     Ok(())
 }
 
+/// Parked virtual base docs stay hidden from `<space>b` and `gn`/`gp`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_diff_supersedes_its_partners_suspended_diff() -> anyhow::Result<()> {
+async fn parked_virtual_base_docs_hidden_from_buffer_navigation() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let tracked = repo.file("tracked.txt");
+    let other = repo.file("other.txt");
     let mut app = AppBuilder::new().with_file(&tracked, None).build()?;
     let mut harness = AppTestHarness::new();
 
     app.editor.open_diff_view(&tracked, "HEAD", Some(true))?;
-    let before = main_diff_state(&app);
-    app.editor.focus(before.base_view_id);
-    open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
-    assert_eq!(app.editor.diff.suspended.len(), 1);
+    let base_doc_id = main_diff_state(&app).base_doc_id;
+    assert!(app.editor.document(base_doc_id).unwrap().is_virtual_base);
 
-    app.editor.focus(before.working_view_id);
-    app.editor.open_diff_view(&tracked, "HEAD", Some(false))?;
-    assert!(app.editor.diff.suspended.is_empty());
-    app.editor.focus(before.base_view_id);
-    assert!(harness.send_keys(&mut app, "ga").await?);
-    assert!(!app.editor.diff.views.contains_key(&before.base_view_id));
-    assert_eq!(app.editor.diff.views.len(), 1);
+    open_other(&mut app, &mut harness, &other).await?;
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+    assert!(app.editor.document(base_doc_id).is_some());
 
-    assert!(harness.send_keys(&mut app, "<C-w>o").await?);
+    // Cycling buffers with `gn` skips the parked virtual base snapshot.
+    assert!(harness.send_keys(&mut app, "gn").await?);
+    assert_ne!(app.editor.tree.get(app.editor.tree.focus).doc, base_doc_id);
+    assert_current_doc_path(&app, &tracked);
+    assert!(harness.send_keys(&mut app, "gn").await?);
+    assert_ne!(app.editor.tree.get(app.editor.tree.focus).doc, base_doc_id);
+    assert_current_doc_path(&app, &other);
+
     harness.close(&mut app).await?;
     Ok(())
 }
@@ -2138,7 +2195,7 @@ async fn closing_a_diff_keeps_snapshots_used_by_another_diff() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn closing_a_diff_keeps_snapshots_used_by_a_suspended_diff() -> anyhow::Result<()> {
+async fn closing_a_diff_keeps_snapshots_used_by_a_parked_diff_pair() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let older = repo.rev_parse("HEAD")?;
     repo.commit_all("second")?;
@@ -2148,29 +2205,31 @@ async fn closing_a_diff_keeps_snapshots_used_by_a_suspended_diff() -> anyhow::Re
     let mut app = AppBuilder::new().with_file(&tracked, None).build()?;
     let mut harness = AppTestHarness::new();
 
+    // Open Pair 1 (`older..newer`) and park it by navigating away.
     app.editor
         .open_diff_view_range(&tracked, &older, Some(&newer), Some(false))?;
     let first = main_diff_state(&app);
-    app.editor
-        .switch(first.working_doc_id, Action::VerticalSplit);
-    app.editor
-        .open_diff_view_range(&tracked, &older, Some(&newer), Some(false))?;
-    let second = main_diff_state(&app);
-
-    app.editor.focus(first.working_view_id);
     open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
-    assert_eq!(app.editor.diff.suspended.len(), 1);
-    app.editor.focus(second.working_view_id);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+
+    // Open Pair 2 (`older` vs working tree) sharing `older`'s snapshot, then close Pair 2.
+    app.editor.open_diff_view(&tracked, &older, Some(false))?;
+    let second = main_diff_state(&app);
+    assert_eq!(second.base_doc_id, first.base_doc_id);
+    assert_eq!(app.editor.diff.pairs.len(), 2);
+
     assert!(app.editor.close_diff_view(second.working_view_id));
+    assert_eq!(app.editor.diff.pairs.len(), 1);
     assert!(app.editor.document(first.base_doc_id).is_some());
     assert!(app.editor.document(first.working_doc_id).is_some());
 
-    app.editor.focus(first.working_view_id);
-    assert!(harness.send_keys(&mut app, "ga").await?);
+    // Restoring Pair 1 and explicitly closing it cleans up both virtual snapshots.
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     let restored = main_diff_state(&app);
     assert_eq!(restored.base_doc_id, first.base_doc_id);
     assert_eq!(restored.working_doc_id, first.working_doc_id);
-    assert!(app.editor.close_diff_view(first.working_view_id));
+    assert!(app.editor.close_diff_view(restored.working_view_id));
+    assert!(app.editor.diff.pairs.is_empty());
     assert!(app.editor.document(first.base_doc_id).is_none());
     assert!(app.editor.document(first.working_doc_id).is_none());
 
@@ -2254,7 +2313,7 @@ async fn split_buffer_diff_keeps_revisions_from_other_comparisons() -> anyhow::R
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn diff_reset_forgets_suspended_comparisons() -> anyhow::Result<()> {
+async fn diff_reset_forgets_parked_diff_pairs() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let older = repo.rev_parse("HEAD")?;
     repo.commit_all("second")?;
@@ -2265,11 +2324,13 @@ async fn diff_reset_forgets_suspended_comparisons() -> anyhow::Result<()> {
 
     for keys in [":diff-reset<ret>", "<space>mr"] {
         app.editor.open_diff_view(&tracked, &older, Some(false))?;
+        let base_doc = main_diff_state(&app).base_doc_id;
         open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
-        assert_eq!(app.editor.diff.suspended.len(), 1);
+        assert_eq!(app.editor.diff.pairs.len(), 1);
 
         assert!(harness.send_keys(&mut app, keys).await?);
-        assert!(app.editor.diff.suspended.is_empty());
+        assert!(app.editor.diff.pairs.is_empty());
+        assert!(app.editor.document(base_doc).is_none());
         assert!(harness.send_keys(&mut app, "<C-o>").await?);
         assert_current_doc_path(&app, &tracked);
         assert!(app.editor.diff.views.is_empty());
@@ -2296,7 +2357,7 @@ async fn navigating_from_an_empty_scratch_diff_preserves_its_buffer() -> anyhow:
 
     assert!(harness.send_keys(&mut app, ":new<ret>").await?);
     assert!(app.editor.document(working).is_some());
-    assert!(harness.send_keys(&mut app, "ga").await?);
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     let restored = main_diff_state(&app);
     assert_eq!(restored.base_doc_id, base);
     assert_eq!(restored.working_doc_id, working);
@@ -2364,15 +2425,16 @@ async fn jumping_the_base_pane_to_the_working_file_leaves_the_diff() -> anyhow::
         app.editor.diff.views.is_empty(),
         "a pane showing the working file is not the base pane"
     );
-    assert_eq!(app.editor.tree.views().count(), 2);
+    assert_eq!(app.editor.tree.views().count(), 1);
     let working_doc = app.editor.document(before.working_doc_id).unwrap();
     assert!(!working_doc.char_diff_enabled);
 
-    assert!(harness.send_keys(&mut app, "<C-i>").await?);
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     assert_eq!(app.editor.diff.views.len(), 2);
     assert_eq!(app.editor.tree.views().count(), 2);
+    let restored = main_diff_state(&app);
     assert_eq!(
-        app.editor.tree.get(before.base_view_id).doc,
+        app.editor.tree.get(restored.base_view_id).doc,
         before.base_doc_id
     );
 
@@ -2667,7 +2729,7 @@ async fn suspending_one_comparison_keeps_the_other_baseline() -> anyhow::Result<
         view_diff_base_text(&app, first.working_doc_id, second.working_view_id).as_deref(),
         Some(head_text.as_str())
     );
-    assert!(harness.send_keys(&mut app, "ga").await?);
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     assert!(harness.wait_for_idle(&mut app).await?);
     assert_eq!(
         view_diff_base_text(&app, first.working_doc_id, first.working_view_id).as_deref(),
@@ -2752,7 +2814,7 @@ async fn failed_diff_open_preserves_the_current_comparison() -> anyhow::Result<(
             assert_eq!(after.working_doc_id, before.working_doc_id);
             assert_eq!(after.is_split(), split);
             assert_eq!(current_cursor_line(&app), 39);
-            assert!(app.editor.diff.suspended.is_empty());
+            assert_eq!(app.editor.diff.pairs.len(), 1);
         }
     }
 
@@ -2762,7 +2824,7 @@ async fn failed_diff_open_preserves_the_current_comparison() -> anyhow::Result<(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn failed_diff_open_keeps_a_suspended_comparison() -> anyhow::Result<()> {
+async fn failed_diff_open_keeps_a_parked_diff_pair() -> anyhow::Result<()> {
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let tracked = repo.file("tracked.txt");
@@ -2775,10 +2837,9 @@ async fn failed_diff_open_keeps_a_suspended_comparison() -> anyhow::Result<()> {
         .editor
         .open_diff_view(&tracked, "missing-ref", Some(false))
         .is_err());
-    assert_eq!(app.editor.diff.suspended.len(), 1);
-    assert!(harness.send_keys(&mut app, "ga").await?);
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     let restored = main_diff_state(&app);
-    assert_eq!(restored.working_view_id, before.working_view_id);
     assert_eq!(restored.working_doc_id, before.working_doc_id);
     assert!(restored.is_split());
 
@@ -2884,8 +2945,10 @@ async fn leaving_a_diff_against_an_older_commit_goes_back_to_head() -> anyhow::R
     assert!(!revision.char_diff_minus_side);
     assert!(revision.diff_handle().is_none());
 
-    // Jumping back still finds the diff, against the same commit.
+    // Jumping back opens the plain buffer; `<space>mv` restores the diff against the older commit.
     assert!(harness.send_keys(&mut app, "<C-o>").await?);
+    assert!(app.editor.diff.views.is_empty());
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     assert_eq!(app.editor.diff.views.len(), 2);
     assert_eq!(
         diff_base_text(&app, diff_state.working_doc_id).as_deref(),
@@ -2897,11 +2960,12 @@ async fn leaving_a_diff_against_an_older_commit_goes_back_to_head() -> anyhow::R
     Ok(())
 }
 
-/// A snapshot of `HEAD` stays open when its diff is left, to be jumped back to.
-/// Once `HEAD` moved on, the jump back, or diffing the file again, reused it
-/// and compared the file with the commit before.
+/// A parked `HEAD` comparison keeps its original snapshot and is flagged
+/// stale once `HEAD` moves on, until the user explicitly refreshes it
+/// (`<space>mu` or `<C-r>` inside `<space>ml`).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_diff_against_head_follows_a_new_commit() -> anyhow::Result<()> {
+async fn parked_head_diff_marks_stale_on_new_commit_and_refreshes_explicitly() -> anyhow::Result<()>
+{
     let repo = repo_with_a_file_to_jump_to()?;
     let _cwd = CwdGuard::enter(repo.path()).await?;
     let tracked = repo.file("tracked.txt");
@@ -2918,11 +2982,29 @@ async fn a_diff_against_head_follows_a_new_commit() -> anyhow::Result<()> {
     let new_head = repo.rev_parse("HEAD")?;
     assert_ne!(old_head, new_head);
 
-    assert!(harness.send_keys(&mut app, "<C-o>").await?);
+    // Refreshing comparison state flags the parked pair stale without mutating it.
+    app.editor.refresh_comparison_state();
+    assert_eq!(app.editor.diff.pairs.len(), 1);
+    assert!(app.editor.diff.pairs[0].state.stale);
+
+    // Restoring keeps the exact original snapshot and displays STALE in the statusline.
+    assert!(harness.send_keys(&mut app, "<space>mv").await?);
     assert_eq!(app.editor.diff.views.len(), 2, "the diff should be back");
-    let diff_state = main_diff_state(&app);
-    assert_ne!(diff_state.base_doc_id, before.base_doc_id);
-    let base = app.editor.document(diff_state.base_doc_id).unwrap();
+    let restored = main_diff_state(&app);
+    assert_eq!(restored.base_doc_id, before.base_doc_id);
+    assert!(restored.stale);
+    assert!(app
+        .editor
+        .comparison_label(restored.working_view_id)
+        .contains("STALE"));
+
+    // Park again and refresh directly from `<space>ml` with `<C-r>`.
+    open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
+    assert!(harness.send_keys(&mut app, "<space>ml<C-r><ret>").await?);
+    let refreshed = main_diff_state(&app);
+    assert!(!refreshed.stale);
+    assert_ne!(refreshed.base_doc_id, before.base_doc_id);
+    let base = app.editor.document(refreshed.base_doc_id).unwrap();
     assert_eq!(
         base.git_revision.as_ref().unwrap().commit.as_deref(),
         Some(new_head.as_str())
@@ -2930,13 +3012,77 @@ async fn a_diff_against_head_follows_a_new_commit() -> anyhow::Result<()> {
     assert!(base.text().to_string().contains("changed\n"));
     assert!(
         app.editor.document(before.base_doc_id).is_none(),
-        "the snapshot of the old HEAD is gone"
+        "the snapshot of the old HEAD is gone after explicit refresh"
     );
     assert_ne!(
         base.path(),
         None,
         "the new snapshot has a cache file of its own"
     );
+
+    assert!(harness.send_keys(&mut app, "<C-w>o").await?);
+    harness.close(&mut app).await?;
+    Ok(())
+}
+
+/// Committing on the same branch leaves immutable `SHA <-> working` pairs valid
+/// while flagging `HEAD <-> working` stale. Switching branches flags all
+/// working-tree pairs stale while leaving immutable `SHA1..SHA2` ranges valid,
+/// and `<space>mu` reloads an unmodified working buffer from the new branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_switch_flags_working_pairs_stale_and_refresh_reloads_working_file(
+) -> anyhow::Result<()> {
+    let repo = GitRepoFixture::new()?;
+    repo.write_file("tracked.txt", "v1\n")?;
+    repo.write_file("other.txt", "other\n")?;
+    repo.commit_all("v1")?;
+    let sha1 = repo.rev_parse("HEAD")?;
+
+    repo.git(&["checkout", "-b", "feature"])?;
+    repo.write_file("tracked.txt", "feature-v2\n")?;
+    repo.commit_all("feature-v2")?;
+    let sha_feature = repo.rev_parse("HEAD")?;
+
+    repo.git(&["checkout", "-"])?;
+    repo.write_file("tracked.txt", "main-working\n")?;
+
+    let _cwd = CwdGuard::enter(repo.path()).await?;
+    let tracked = repo.file("tracked.txt");
+    let mut app = AppBuilder::new().with_file(&tracked, None).build()?;
+    let mut harness = AppTestHarness::new();
+
+    // Pair 1: immutable range `sha1..sha_feature`
+    app.editor
+        .open_diff_view_range(&tracked, &sha1, Some(&sha_feature), Some(false))?;
+    let range_pair_id = main_diff_state(&app).pair_id.unwrap();
+    // Pair 2: immutable base SHA vs working tree
+    app.editor.open_diff_view(&tracked, &sha1, Some(false))?;
+    let sha_pair_id = main_diff_state(&app).pair_id.unwrap();
+    // Pair 3: moving `HEAD` vs working tree
+    app.editor.open_diff_view(&tracked, "HEAD", Some(false))?;
+    let head_pair_id = main_diff_state(&app).pair_id.unwrap();
+    open_other(&mut app, &mut harness, &repo.file("other.txt")).await?;
+
+    // Commit on the same branch: `HEAD` pair becomes stale, `SHA` and range pairs stay fresh.
+    repo.commit_all("main-commit")?;
+    app.editor.refresh_comparison_state();
+    assert!(!app.editor.diff.pair(range_pair_id).unwrap().state.stale);
+    assert!(!app.editor.diff.pair(sha_pair_id).unwrap().state.stale);
+    assert!(app.editor.diff.pair(head_pair_id).unwrap().state.stale);
+
+    // Switch branch to `feature`: both working-tree pairs go stale, range pair stays fresh.
+    repo.git(&["checkout", "feature"])?;
+    app.editor.refresh_comparison_state();
+    assert!(!app.editor.diff.pair(range_pair_id).unwrap().state.stale);
+    assert!(app.editor.diff.pair(sha_pair_id).unwrap().state.stale);
+    assert!(app.editor.diff.pair(head_pair_id).unwrap().state.stale);
+
+    // Reopen `SHA <-> working`, then `<space>mu` reloads the unmodified working buffer from `feature`.
+    app.editor.open_diff_pair(sha_pair_id)?;
+    assert!(main_diff_state(&app).stale);
+    assert!(harness.send_keys(&mut app, "<space>mu").await?);
+    assert!(!main_diff_state(&app).stale);
+    assert_eq!(current_doc_text(&app), "feature-v2\n");
 
     assert!(harness.send_keys(&mut app, "<C-w>o").await?);
     harness.close(&mut app).await?;

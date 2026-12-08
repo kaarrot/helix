@@ -632,6 +632,9 @@ impl EditorView {
         let current_doc = view!(editor).doc;
 
         for doc in editor.documents() {
+            if doc.is_virtual_base && !editor.tree.views().any(|(v, _)| v.doc == doc.id()) {
+                continue;
+            }
             let fname = doc
                 .path()
                 .unwrap_or(&scratch)

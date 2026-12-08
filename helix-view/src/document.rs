@@ -1257,6 +1257,17 @@ impl Document {
         };
     }
 
+    /// True when the file on disk has a newer mtime than when this buffer was
+    /// last loaded or saved.
+    pub fn has_newer_disk_mtime(&self) -> bool {
+        let Some(path) = self.path() else {
+            return false;
+        };
+        path.metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|mtime| mtime > self.last_saved_time)
+    }
+
     // Detect if the file is readonly and change the readonly field if necessary (unix only)
     pub fn detect_readonly(&mut self) {
         // Virtual git revisions stay read-only even when they have no path

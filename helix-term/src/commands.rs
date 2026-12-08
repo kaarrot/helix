@@ -553,8 +553,10 @@ impl MappableCommand {
         wclose, "Close window",
         wonly, "Close windows except current",
         close_diff_or_merge_view, "Close diff or merge view",
-        diff_toggle_split_view, "Toggle between single-pane and side-by-side diff",
+        diff_toggle_split_view, "Toggle between single-pane and side-by-side diff, or restore a parked diff pair",
         diff_toggle_sync_scroll, "Toggle synchronized scrolling in split diff",
+        diff_pair_picker, "Open diff pair picker",
+        diff_last_pair, "Switch to the last diff pair",
         diff_reset, "Reset diff base to HEAD",
         diff_refresh, "Refresh the current diff or merge comparison",
         diff_revert_hunk, "Revert diff hunks under the selections",
@@ -939,24 +941,28 @@ fn goto_previous_buffer(cx: &mut Context) {
 fn goto_buffer(editor: &mut Editor, direction: Direction, count: usize) {
     let current = view!(editor).doc;
 
-    let id = match direction {
-        Direction::Forward => {
-            let iter = editor.documents.keys();
-            // skip 'count' times past current buffer
-            iter.cycle().skip_while(|id| *id != &current).nth(count)
-        }
-        Direction::Backward => {
-            let iter = editor.documents.keys();
-            // skip 'count' times past current buffer
-            iter.rev()
-                .cycle()
-                .skip_while(|id| *id != &current)
-                .nth(count)
-        }
-    }
-    .unwrap();
+    let ids: Vec<DocumentId> = editor
+        .documents
+        .values()
+        .filter(|doc| doc.id() == current || !doc.is_virtual_base)
+        .map(|doc| doc.id())
+        .collect();
 
-    let id = *id;
+    let id = match direction {
+        Direction::Forward => ids
+            .iter()
+            .cycle()
+            .skip_while(|id| **id != current)
+            .nth(count),
+        Direction::Backward => ids
+            .iter()
+            .rev()
+            .cycle()
+            .skip_while(|id| **id != current)
+            .nth(count),
+    }
+    .copied()
+    .unwrap_or(current);
 
     editor.switch(id, Action::Replace);
 }
@@ -3225,6 +3231,7 @@ fn buffer_picker(cx: &mut Context) {
         .editor
         .documents
         .values()
+        .filter(|doc| doc.id() == current || !doc.is_virtual_base)
         .map(new_meta)
         .collect::<Vec<BufferMeta>>();
 
@@ -5684,13 +5691,13 @@ fn match_brackets(cx: &mut Context) {
 /// Show a jumplist entry in the current view.
 ///
 /// Another buffer takes the view out of its diff, as switching buffers does,
-/// and coming back to the buffer it left puts the diff back around the view.
+/// parking the diff pair and opening the target buffer full-width.
 fn show_jump(cx: &mut Context, from_doc: DocumentId, doc_id: DocumentId, selection: Selection) {
     let scrolloff = cx.editor.config().scrolloff;
     let view_id = view!(cx.editor).id;
     let leaving_merge = cx.editor.leaves_merge(view_id, doc_id);
     if cx.editor.leaves_diff(view_id, doc_id) {
-        cx.editor.suspend_diff_view(view_id);
+        cx.editor.park_diff_view(view_id);
     }
 
     view_mut!(cx.editor).doc = doc_id;
@@ -5711,8 +5718,6 @@ fn show_jump(cx: &mut Context, from_doc: DocumentId, doc_id: DocumentId, selecti
     // Document we switch to might not have been opened in the view before
     doc.ensure_view_init(view.id);
     view.ensure_cursor_in_view_center(doc, scrolloff);
-
-    cx.editor.resume_diff_view(view_id);
 }
 
 fn jump_forward(cx: &mut Context) {

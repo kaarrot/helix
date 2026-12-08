@@ -1965,8 +1965,8 @@ impl Editor {
     fn replace_document_in_view(&mut self, current_view: ViewId, doc_id: DocumentId) {
         // Every way of putting another buffer in a view comes through here, so
         // none can leave the view registered as a diff pane it no longer
-        // shows. `switch` suspends the diff first, so returning restores it;
-        // the rest (closing a buffer, the debugger showing a frame) end it.
+        // shows. `switch` parks the diff first so it stays in the pair list;
+        // the rest (closing a buffer, the debugger showing a frame) detach it.
         if self.leaves_diff(current_view, doc_id) {
             self.detach_diff_view(current_view);
         }
@@ -1981,7 +1981,6 @@ impl Editor {
         doc.mark_as_focused();
 
         view.ensure_cursor_in_view(doc, scrolloff);
-        self.resume_diff_view(current_view);
     }
 
     pub fn switch(&mut self, id: DocumentId, action: Action) {
@@ -2050,12 +2049,11 @@ impl Editor {
                     }
                 }
 
-                // Drop the session from this view but keep revision buffers so
-                // the same file can stay open at other commits. The diff is
-                // remembered, so jumping back to this buffer restores it.
-                // Before the buffer changes, or the view would only detach.
+                // Park the active diff pair so it stays in the session pair
+                // list and collapse its partner pane symmetrically so the
+                // target buffer opens full-width.
                 if leaving_diff {
-                    self.suspend_diff_view(view_id);
+                    self.park_diff_view(view_id);
                 }
 
                 self.replace_document_in_view(view_id, id);
@@ -2213,7 +2211,6 @@ impl Editor {
         }
         let views_before = self.tree.views().count();
         let mut closed_session = false;
-        self.forget_suspended_diffs(id);
         // Clean up any diff/merge session that owns this view.
         if self.diff.views.contains_key(&id) {
             closed_session |= self.close_diff_view(id);
@@ -2269,6 +2266,12 @@ impl Editor {
         for view_id in diff_views {
             self.close_diff_view(view_id);
         }
+        // Any parked buffer-diff pair referencing this closed document can no
+        // longer be restored.
+        self.diff.pairs.retain(|pair| {
+            !(pair.state.source == crate::diff_view::DiffViewSource::Buffers
+                && pair.contains_doc(doc_id))
+        });
 
         // Tear down merges before deciding whether to close or replace their
         // views. `close` deliberately keeps a merge's last view alive; doing
@@ -3310,7 +3313,46 @@ impl Editor {
         }
     }
 
-    fn register_diff_view(&mut self, state: crate::diff_view::DiffViewState) {
+    fn register_diff_view(&mut self, mut state: crate::diff_view::DiffViewState) {
+        use crate::diff_view::{DiffPair, DiffSide};
+
+        let existing_idx = state
+            .pair_id
+            .and_then(|id| self.diff.pairs.iter().position(|pair| pair.id == id))
+            .or_else(|| {
+                self.diff
+                    .pairs
+                    .iter()
+                    .position(|pair| pair.matches_state(&state))
+            });
+
+        let pair_id = if let Some(idx) = existing_idx {
+            let mut pair = self.diff.pairs.remove(idx);
+            let id = pair.id;
+            state.pair_id = Some(id);
+            pair.state = state.clone();
+            pair.split = state.is_split();
+            self.diff.pairs.insert(0, pair);
+            id
+        } else {
+            let id = self.diff.alloc_pair_id();
+            state.pair_id = Some(id);
+            self.diff.pairs.insert(
+                0,
+                DiffPair {
+                    id,
+                    state: state.clone(),
+                    split: state.is_split(),
+                    active_side: DiffSide::Working,
+                    base_cursor: None,
+                    working_cursor: None,
+                },
+            );
+            self.evict_excess_diff_pairs();
+            id
+        };
+        state.pair_id = Some(pair_id);
+
         let base = self.documents[&state.base_doc_id].text().clone();
         let working = self.documents[&state.working_doc_id].text().clone();
         let working_handle = helix_vcs::DiffHandle::new(base, working);
@@ -3327,6 +3369,35 @@ impl Editor {
         self.diff.views.insert(state.base_view_id, state.clone());
         self.diff.views.insert(state.working_view_id, state);
         self.sync_diff_alignment_views();
+    }
+
+    fn evict_excess_diff_pairs(&mut self) {
+        use crate::diff_view::DiffPair;
+
+        while self.diff.pairs.len() > DiffPair::LIMIT {
+            let Some(evict_idx) = self.diff.pairs.iter().rposition(|pair| {
+                !self
+                    .diff
+                    .views
+                    .values()
+                    .any(|state| state.pair_id == Some(pair.id))
+            }) else {
+                break;
+            };
+            let evicted = self.diff.pairs.remove(evict_idx);
+            self.cleanup_closed_diff_pair_docs(&evicted.state);
+        }
+    }
+
+    fn cleanup_closed_diff_pair_docs(&mut self, state: &crate::diff_view::DiffViewState) {
+        if state.close_base_doc_on_close && !self.diff_document_is_referenced(state.base_doc_id) {
+            let _ = self.close_document(state.base_doc_id, true);
+        }
+        if state.close_working_doc_on_close
+            && !self.diff_document_is_referenced(state.working_doc_id)
+        {
+            let _ = self.close_document(state.working_doc_id, true);
+        }
     }
 
     pub fn sync_diff_alignment_views(&mut self) {
@@ -3358,23 +3429,6 @@ impl Editor {
         for (view_id, peer) in updates {
             if self.tree.contains(view_id) {
                 self.tree.get_mut(view_id).diff_alignment = peer;
-            }
-        }
-    }
-
-    /// A comparison replaces only the focused pane and its old partner.
-    /// Unrelated splits and their navigation state belong to the user.
-    fn detach_diff_for_replacement(&mut self, view_id: ViewId) {
-        let partner = self
-            .diff
-            .views
-            .get(&view_id)
-            .and_then(|state| state.paired_view(view_id))
-            .filter(|&partner| partner != view_id);
-        self.detach_diff_view(view_id);
-        if let Some(partner) = partner {
-            if self.tree.contains(partner) {
-                self.close(partner);
             }
         }
     }
@@ -3459,16 +3513,19 @@ impl Editor {
 
         let focused_view = self.tree.focus;
         let previous_view = self.tree.get(focused_view).clone();
-        self.forget_suspended_diffs(focused_view);
         if self.diff.merge_views.contains_key(&focused_view) {
             self.close_merge_session_leaving_view(focused_view, &[base_doc_id, working_doc_id]);
         }
         if self.diff.views.contains_key(&focused_view) {
-            self.detach_diff_for_replacement(focused_view);
+            self.park_diff_view(focused_view);
         }
 
         let split_view_override = split_view_override.or(self.diff.split_view_override);
         let split_view = split_view_override.unwrap_or_else(|| self.config().diff.split_view);
+        let opened_branch = self
+            .diff_providers
+            .get_current_head_name(&working_path)
+            .map(|head| head.load_full().to_string());
         if split_view {
             self.switch(base_doc_id, Action::Replace);
             let base_view_id = self.tree.focus;
@@ -3488,6 +3545,7 @@ impl Editor {
                 None,
             )
             .close_base_doc_on_close();
+            diff_state.opened_branch = opened_branch;
             diff_state.close_working_doc_on_close = working_is_virtual;
             self.register_diff_view(diff_state);
         } else {
@@ -3507,6 +3565,7 @@ impl Editor {
                 None,
             )
             .close_base_doc_on_close();
+            diff_state.opened_branch = opened_branch;
             diff_state.close_working_doc_on_close = working_is_virtual;
             self.register_diff_view(diff_state);
         }
@@ -3563,7 +3622,6 @@ impl Editor {
 
                 let focused_view = self.tree.focus;
                 let previous_view = self.tree.get(focused_view).clone();
-                self.forget_suspended_diffs(focused_view);
                 if self.diff.merge_views.contains_key(&focused_view) {
                     self.close_merge_session_leaving_view(
                         focused_view,
@@ -3571,7 +3629,7 @@ impl Editor {
                     );
                 }
                 if self.diff.views.contains_key(&focused_view) {
-                    self.detach_diff_for_replacement(focused_view);
+                    self.park_diff_view(focused_view);
                 }
 
                 let split_view =
@@ -3648,23 +3706,11 @@ impl Editor {
 
         let focused_view = self.tree.focus;
         let previous_view = self.tree.get(focused_view).clone();
-        self.forget_suspended_diffs(focused_view);
         if self.diff.merge_views.contains_key(&focused_view) {
             self.close_merge_session_leaving_view(focused_view, &[base_doc_id, working_doc_id]);
         }
-        if let Some(state) = self.diff.views.get_mut(&focused_view) {
-            // The diff being replaced closes its revision buffers with it, and
-            // the new one may be made of one of them: the base pane's revision
-            // is the buffer `:diff-buffer` there compares. Keep that one open.
-            for doc_id in [base_doc_id, working_doc_id] {
-                if state.base_doc_id == doc_id {
-                    state.close_base_doc_on_close = false;
-                }
-                if state.working_doc_id == doc_id {
-                    state.close_working_doc_on_close = false;
-                }
-            }
-            self.close_diff_view(focused_view);
+        if self.diff.views.contains_key(&focused_view) {
+            self.park_diff_view(focused_view);
         }
         if !self.documents.contains_key(&base_doc_id)
             || !self.documents.contains_key(&working_doc_id)
@@ -3734,46 +3780,107 @@ impl Editor {
             .is_some_and(|state| doc_id != state.doc_in_view(view_id))
     }
 
-    /// Active and suspended comparisons both keep their buffers alive.
+    /// Active and parked diff pairs both keep their buffers alive.
     fn diff_document_is_referenced(&self, doc_id: DocumentId) -> bool {
         self.diff
             .views
             .values()
-            .chain(self.diff.suspended.iter().map(|suspended| &suspended.state))
+            .chain(self.diff.pairs.iter().map(|pair| &pair.state))
             .any(|state| state.base_doc_id == doc_id || state.working_doc_id == doc_id)
     }
 
-    /// Take `view_id` out of its diff because another buffer is about to be
-    /// shown in it, and remember the diff.
-    ///
-    /// The view's jumplist still points back at the buffer it showed. Jumping
-    /// there again finds the diff here and [`Self::resume_diff_view`] puts it
-    /// back, rather than leaving a plain buffer to be diffed all over again,
-    /// from the top.
-    pub fn suspend_diff_view(&mut self, view_id: ViewId) {
-        use crate::diff_view::SuspendedDiff;
+    /// Capture live cursor positions, active side, and split mode of `view_id`
+    /// into its registered [`crate::diff_view::DiffPair`] and move that pair
+    /// to the MRU front.
+    pub fn snapshot_diff_pair(&mut self, view_id: ViewId) {
+        use crate::diff_view::{DiffPair, DiffSide};
 
         let Some(state) = self.diff.views.get(&view_id).cloned() else {
             return;
         };
-        let suspended = SuspendedDiff { view_id, state };
-        let shown = suspended.shown_doc();
-        self.diff
-            .suspended
-            .retain(|other| other.view_id != view_id || other.shown_doc() != shown);
-        self.diff.suspended.push(suspended);
-        if self.diff.suspended.len() > SuspendedDiff::LIMIT {
-            self.diff.suspended.remove(0);
+        let active_side = if state.is_split() && view_id == state.base_view_id {
+            DiffSide::Base
+        } else {
+            DiffSide::Working
+        };
+        let base_cursor = if state.is_split() {
+            self.document(state.base_doc_id).and_then(|doc| {
+                doc.selections()
+                    .get(&state.base_view_id)
+                    .map(|sel| sel.primary().cursor(doc.text().slice(..)))
+            })
+        } else {
+            None
+        };
+        let working_cursor = self.document(state.working_doc_id).and_then(|doc| {
+            doc.selections()
+                .get(&state.working_view_id)
+                .map(|sel| sel.primary().cursor(doc.text().slice(..)))
+        });
+
+        let existing_idx = state
+            .pair_id
+            .and_then(|id| self.diff.pairs.iter().position(|pair| pair.id == id))
+            .or_else(|| {
+                self.diff
+                    .pairs
+                    .iter()
+                    .position(|pair| pair.matches_state(&state))
+            });
+
+        if let Some(idx) = existing_idx {
+            let mut pair = self.diff.pairs.remove(idx);
+            pair.state = state;
+            pair.split = pair.state.is_split();
+            pair.active_side = active_side;
+            if base_cursor.is_some() {
+                pair.base_cursor = base_cursor;
+            }
+            if working_cursor.is_some() {
+                pair.working_cursor = working_cursor;
+            }
+            self.diff.pairs.insert(0, pair);
+        } else {
+            let id = self.diff.alloc_pair_id();
+            let mut saved_state = state;
+            saved_state.pair_id = Some(id);
+            self.diff.pairs.insert(
+                0,
+                DiffPair {
+                    id,
+                    split: saved_state.is_split(),
+                    state: saved_state,
+                    active_side,
+                    base_cursor,
+                    working_cursor,
+                },
+            );
+            self.evict_excess_diff_pairs();
         }
+    }
+
+    /// Take `view_id` out of its active diff because another buffer or another
+    /// diff is replacing it. Preserves the diff pair in `self.diff.pairs` and
+    /// symmetrically closes the partner pane so `view_id` remains full-width.
+    pub fn park_diff_view(&mut self, view_id: ViewId) {
+        if !self.diff.views.contains_key(&view_id) {
+            return;
+        }
+        self.snapshot_diff_pair(view_id);
         self.detach_diff_view(view_id);
     }
 
-    /// Forget the diffs `view_id` was taken out of, or whose base pane left
-    /// this working pane behind. Starting or ending a diff here supersedes
-    /// either kind of suspended comparison.
-    fn forget_suspended_diffs(&mut self, view_id: ViewId) {
-        self.diff.suspended.retain(|suspended| {
-            suspended.view_id != view_id && suspended.state.working_view_id != view_id
+    /// Drop any buffer-diff pairs whose documents have been closed.
+    pub fn prune_dead_diff_pairs(&mut self) {
+        use crate::diff_view::DiffViewSource;
+
+        self.diff.pairs.retain(|pair| match pair.state.source {
+            DiffViewSource::Buffers => {
+                self.documents.contains_key(&pair.state.base_doc_id)
+                    && self.documents.contains_key(&pair.state.working_doc_id)
+                    && pair.state.base_doc_id != pair.state.working_doc_id
+            }
+            DiffViewSource::Git => true,
         });
     }
 
@@ -3810,134 +3917,443 @@ impl Editor {
         Some((target_line_start + source_col).min(target_line_end))
     }
 
-    /// Put back the diff `view_id` was taken out of by
-    /// [`Self::suspend_diff_view`], now that it shows the buffer it left.
-    /// Returns whether a diff was restored.
+    /// Swap the document shown in `view_id` without closing or recreating splits.
+    fn swap_document_in_view_in_place(&mut self, view_id: ViewId, doc_id: DocumentId) {
+        let scrolloff = self.config().scrolloff;
+        let view = self.tree.get_mut(view_id);
+        view.doc = doc_id;
+        let doc = doc_mut!(self, &doc_id);
+        doc.ensure_view_init(view.id);
+        view.sync_changes(doc);
+        doc.mark_as_focused();
+        view.ensure_cursor_in_view(doc, scrolloff);
+    }
+
+    /// Open or switch to a registered [`crate::diff_view::DiffPair`].
     ///
-    /// The view keeps everything it has: its cursor, scroll and jumplist. A
-    /// working pane gets its base pane back beside it; a base pane finds the
-    /// working pane where it was left. Neither is rebuilt from the top the way
-    /// opening the diff again would.
-    pub fn resume_diff_view(&mut self, view_id: ViewId) -> bool {
-        use crate::diff_view::DiffViewSource;
+    /// When already in a split diff and switching to another split diff, swaps
+    /// both panes' documents in place without tearing down or rebuilding the
+    /// split layout. Preserves cursor positions, active side, and split mode.
+    pub fn open_diff_pair(&mut self, pair_id: crate::diff_view::DiffPairId) -> Result<(), Error> {
+        use crate::diff_view::{DiffSide, DiffViewSource};
 
-        if self.tree.focus != view_id || self.diff.views.contains_key(&view_id) {
-            return false;
+        let Some(pair) = self.diff.pair(pair_id).cloned() else {
+            anyhow::bail!("Diff pair no longer exists");
+        };
+
+        let focused_view = self.tree.focus;
+        if self.diff.active_pair_id(focused_view) == Some(pair_id) {
+            self.snapshot_diff_pair(focused_view);
+            return Ok(());
         }
-        let Some(doc_id) = self.tree.try_get(view_id).map(|view| view.doc) else {
-            return false;
-        };
-        let Some(index) = self.diff.suspended.iter().position(|suspended| {
-            (suspended.view_id == view_id && suspended.shown_doc() == doc_id)
-                || (suspended.view_id != suspended.state.working_view_id
-                    && suspended.state.working_view_id == view_id
-                    && suspended.state.working_doc_id == doc_id)
-        }) else {
-            return false;
-        };
-        let suspended = self.diff.suspended[index].clone();
-        let mut state = suspended.state;
 
-        if suspended.view_id != state.working_view_id {
-            // Leaving the base pane keeps both views. Either may be the last
-            // to return; retain the comparison until both buffers are back.
-            let panes_are_intact = [
-                (state.base_view_id, state.base_doc_id),
-                (state.working_view_id, state.working_doc_id),
-            ]
-            .into_iter()
-            .all(|(pane, doc)| {
-                !self.diff.views.contains_key(&pane)
-                    && self.tree.try_get(pane).is_some_and(|view| view.doc == doc)
-                    && self.documents.contains_key(&doc)
-            });
-            if !panes_are_intact {
-                return false;
+        // Resolve/validate target documents before mutating any views.
+        let (target_base_doc, target_working_doc) = match pair.state.source {
+            DiffViewSource::Buffers => {
+                if !self.documents.contains_key(&pair.state.base_doc_id)
+                    || !self.documents.contains_key(&pair.state.working_doc_id)
+                    || pair.state.base_doc_id == pair.state.working_doc_id
+                {
+                    self.diff.pairs.retain(|p| p.id != pair_id);
+                    anyhow::bail!("A buffer in this diff pair was closed");
+                }
+                (pair.state.base_doc_id, pair.state.working_doc_id)
             }
-            self.diff.suspended.remove(index);
-            self.register_diff_view(state);
-            self.ensure_cursor_in_view(view_id);
-            return true;
+            DiffViewSource::Git => {
+                // Keep the exact snapshot that was originally opened rather than
+                // silently swapping commits under the user; staleness is
+                // indicated visually and refreshed explicitly via :diff-refresh.
+                let base_doc = if self.documents.contains_key(&pair.state.base_doc_id) {
+                    pair.state.base_doc_id
+                } else {
+                    self.get_or_create_git_revision_doc(&pair.state.base_path, &pair.state.base_ref)?
+                };
+                let working_doc = if self.documents.contains_key(&pair.state.working_doc_id) {
+                    pair.state.working_doc_id
+                } else if let Some(target_ref) = &pair.state.target_ref {
+                    self.get_or_create_git_revision_doc(&pair.state.working_path, target_ref)?
+                } else if pair.state.working_path.exists() {
+                    self.open(&pair.state.working_path, Action::Load)?
+                } else {
+                    anyhow::bail!(
+                        "Working file {} no longer exists",
+                        pair.state.working_path.display()
+                    );
+                };
+                if base_doc == working_doc {
+                    anyhow::bail!("Cannot diff a buffer against itself");
+                }
+                (base_doc, working_doc)
+            }
+        };
+
+        if self.diff.merge_views.contains_key(&focused_view) {
+            self.close_merge_session_leaving_view(
+                focused_view,
+                &[target_base_doc, target_working_doc],
+            );
         }
 
-        // The working pane came back. Its base revision stays open when the
-        // diff is left, unless it was closed since, and a git revision can be
-        // read again. Buffers cannot.
-        let base_doc_id = match state.source {
-            DiffViewSource::Git => {
-                match self.get_or_create_git_revision_doc(&state.base_path, &state.base_ref) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        self.set_error(format!("Failed to restore the diff: {err}"));
-                        return false;
+        let current_diff = self.diff.views.get(&focused_view).cloned();
+        if current_diff.is_some() {
+            self.snapshot_diff_pair(focused_view);
+        }
+
+        let mut new_state = pair.state.clone();
+        new_state.pair_id = Some(pair_id);
+        new_state.base_doc_id = target_base_doc;
+        new_state.working_doc_id = target_working_doc;
+
+        let (base_view_id, working_view_id) = if let Some(cur) = current_diff
+            .as_ref()
+            .filter(|c| c.is_split() && pair.split)
+            .filter(|c| self.tree.contains(c.base_view_id) && self.tree.contains(c.working_view_id))
+        {
+            // Fast path: swap both panes in place inside the existing split.
+            self.diff.views.remove(&cur.base_view_id);
+            self.diff.views.remove(&cur.working_view_id);
+            self.unlink_diff_documents(cur);
+            self.enter_normal_mode();
+            self.swap_document_in_view_in_place(cur.base_view_id, target_base_doc);
+            self.swap_document_in_view_in_place(cur.working_view_id, target_working_doc);
+            new_state.base_view_id = cur.base_view_id;
+            new_state.working_view_id = cur.working_view_id;
+            self.register_diff_view(new_state);
+            (cur.base_view_id, cur.working_view_id)
+        } else {
+            if current_diff.is_some() {
+                self.detach_diff_view(focused_view);
+            }
+            let surviving = self.tree.focus;
+            let previous_view = self.tree.get(surviving).clone();
+            self.enter_normal_mode();
+            if pair.split {
+                self.replace_document_in_view(surviving, target_base_doc);
+                let base_view_id = self.tree.focus;
+                self.switch(target_working_doc, Action::VerticalSplit);
+                let working_view_id = self.tree.focus;
+                new_state.base_view_id = base_view_id;
+                new_state.working_view_id = working_view_id;
+                self.register_diff_view(new_state);
+                self.inherit_comparison_history(&previous_view);
+                (base_view_id, working_view_id)
+            } else {
+                self.switch(target_working_doc, Action::Replace);
+                let working_view_id = self.tree.focus;
+                new_state.base_view_id = working_view_id;
+                new_state.working_view_id = working_view_id;
+                self.register_diff_view(new_state);
+                (working_view_id, working_view_id)
+            }
+        };
+
+        let target_focus = if pair.split && pair.active_side == DiffSide::Base {
+            base_view_id
+        } else {
+            working_view_id
+        };
+        // Focus target pane BEFORE restoring saved selections so Editor::focus's
+        // synchronized-cursor mapping doesn't overwrite the saved cursor.
+        self.focus(target_focus);
+
+        if pair.split && pair.state.sync_scroll {
+            // In synchronized split mode, restore the active side's saved
+            // cursor and map the inactive side to the matching line so
+            // switching panes later doesn't yank scroll back to an old cursor.
+            let (active_view, active_doc, active_pos, passive_view, passive_doc) =
+                if target_focus == base_view_id {
+                    (
+                        base_view_id,
+                        target_base_doc,
+                        pair.base_cursor,
+                        working_view_id,
+                        target_working_doc,
+                    )
+                } else {
+                    (
+                        working_view_id,
+                        target_working_doc,
+                        pair.working_cursor,
+                        base_view_id,
+                        target_base_doc,
+                    )
+                };
+            if let (Some(pos), Some(doc)) = (active_pos, self.document_mut(active_doc)) {
+                let clamped = pos.min(doc.text().len_chars());
+                doc.set_selection(active_view, Selection::point(clamped));
+            }
+            if let Some(pos) = self.document(active_doc).map(|doc| {
+                doc.selection(active_view)
+                    .primary()
+                    .cursor(doc.text().slice(..))
+            }) {
+                if let Some(mapped) = self.map_position_between_documents(
+                    active_view,
+                    active_doc,
+                    passive_doc,
+                    pos,
+                ) {
+                    if let Some(doc) = self.document_mut(passive_doc) {
+                        doc.set_selection(passive_view, Selection::point(mapped));
                     }
                 }
             }
-            DiffViewSource::Buffers if self.documents.contains_key(&state.base_doc_id) => {
-                state.base_doc_id
+        } else {
+            if pair.split {
+                if let (Some(pos), Some(doc)) =
+                    (pair.base_cursor, self.document_mut(target_base_doc))
+                {
+                    let clamped = pos.min(doc.text().len_chars());
+                    doc.set_selection(base_view_id, Selection::point(clamped));
+                }
             }
-            DiffViewSource::Buffers => return false,
-        };
-        if base_doc_id == doc_id {
-            return false;
-        }
-        self.diff.suspended.remove(index);
-        let was_split = state.is_split();
-        state.base_doc_id = base_doc_id;
-        state.working_doc_id = doc_id;
-        state.working_view_id = view_id;
-        state.base_view_id = view_id;
-
-        if was_split {
-            // The base pane sits to the left, as it did when the diff opened,
-            // and the working pane keeps the focus.
-            self.switch(base_doc_id, Action::VerticalSplit);
-            let base_view_id = self.tree.focus;
-            self.tree.swap_split_in_direction(tree::Direction::Left);
-            self.focus(view_id);
-            state.base_view_id = base_view_id;
-        }
-
-        let base_view_id = state.base_view_id;
-        self.register_diff_view(state);
-
-        if was_split {
-            // The new pane starts at the top of its buffer. Put its cursor
-            // level with the working pane's: with its scroll following the
-            // working pane's below, a cursor left at the top would pull the
-            // view back there as soon as the pane is focused.
-            let cursor = self.document(doc_id).map(|doc| {
-                doc.selection(view_id)
-                    .primary()
-                    .cursor(doc.text().slice(..))
-            });
-            let mapped = cursor.and_then(|cursor| {
-                self.map_position_between_documents(view_id, doc_id, base_doc_id, cursor)
-            });
-            if let (Some(mapped), Some(base_doc)) = (mapped, self.document_mut(base_doc_id)) {
-                base_doc.set_selection(base_view_id, Selection::point(mapped));
+            if let (Some(pos), Some(doc)) =
+                (pair.working_cursor, self.document_mut(target_working_doc))
+            {
+                let clamped = pos.min(doc.text().len_chars());
+                doc.set_selection(working_view_id, Selection::point(clamped));
             }
         }
 
-        // Narrower than it was, and the base pane's scroll is not set yet.
-        self.ensure_cursor_in_view(view_id);
-        true
+        self.ensure_cursor_in_view(target_focus);
+        if pair.split {
+            let other = if target_focus == base_view_id {
+                working_view_id
+            } else {
+                base_view_id
+            };
+            self.ensure_cursor_in_view(other);
+            self.sync_scroll_to_linked_views(target_focus);
+        }
+
+        if let Some(saved) = self.diff.pair_mut(pair_id) {
+            saved.active_side = pair.active_side;
+        }
+        self.refresh_comparison_state();
+        Ok(())
     }
 
-    /// Drop the diff session from this view without closing revision buffers.
-    /// A working pane leaves its base pane closed behind it. Leaving the base
-    /// pane keeps the working file visible so either pane can return later.
+    /// Reload an unmodified working-tree document from disk so refreshing a
+    /// stale comparison after a branch switch picks up the new working file
+    /// without discarding unsaved edits.
+    pub fn reload_unmodified_working_doc(&mut self, doc_id: DocumentId) {
+        let should_reload = self.documents.get(&doc_id).is_some_and(|doc| {
+            !doc.is_virtual_base
+                && !doc.is_modified()
+                && doc.path().is_some_and(|path| path.exists())
+        });
+        if !should_reload {
+            return;
+        }
+        let view_id = self.tree.focus;
+        if let Some(doc) = self.documents.get_mut(&doc_id) {
+            doc.ensure_view_init(view_id);
+        }
+        let scrolloff = self.config().scrolloff;
+        let view = self.tree.get_mut(view_id);
+        if let Some(doc) = self.documents.get_mut(&doc_id) {
+            view.sync_changes(doc);
+            if doc.reload(view, &self.diff_providers).is_ok() {
+                if view.doc == doc_id {
+                    view.ensure_cursor_in_view(doc, scrolloff);
+                }
+                if let Some(path) = doc.path() {
+                    self.language_servers
+                        .file_event_handler
+                        .file_changed(path.clone());
+                }
+            }
+        }
+    }
+
+    /// Explicitly refresh a registered Git diff pair (whether active or parked):
+    /// re-resolves moving Git refs, reloads an unmodified working file from
+    /// disk if present, updates `opened_branch`, and clears `stale`.
+    pub fn refresh_diff_pair(
+        &mut self,
+        pair_id: crate::diff_view::DiffPairId,
+    ) -> Result<(), Error> {
+        use crate::diff_view::DiffViewSource;
+
+        let Some(pair) = self.diff.pair(pair_id).cloned() else {
+            anyhow::bail!("Diff pair no longer exists");
+        };
+        anyhow::ensure!(
+            pair.state.source == DiffViewSource::Git,
+            "Buffer comparisons already update with edits"
+        );
+
+        let is_active_in_focus = self.diff.active_pair_id(self.tree.focus) == Some(pair_id);
+        let active_view = if is_active_in_focus {
+            Some(self.tree.focus)
+        } else {
+            self.diff
+                .views
+                .iter()
+                .find(|(_, state)| state.pair_id == Some(pair_id))
+                .map(|(&view_id, _)| view_id)
+        };
+
+        if pair.state.target_ref.is_none() && !pair.state.close_working_doc_on_close {
+            self.reload_unmodified_working_doc(pair.state.working_doc_id);
+        }
+
+        if let Some(view_id) = active_view {
+            let prev_focus = self.tree.focus;
+            self.focus(view_id);
+            let res = self.open_diff_view_range_with_paths(
+                &pair.state.base_path,
+                &pair.state.working_path,
+                &pair.state.base_ref,
+                pair.state.target_ref.as_deref(),
+                Some(pair.split),
+            );
+            if prev_focus != view_id && self.tree.contains(prev_focus) {
+                self.focus(prev_focus);
+            }
+            res?;
+            self.refresh_comparison_state();
+            return Ok(());
+        }
+
+        // Parked Git pair: refresh snapshots in place without switching views.
+        let old_base_doc = pair.state.base_doc_id;
+        let old_working_doc = pair.state.working_doc_id;
+        let new_base_doc =
+            self.get_or_create_git_revision_doc(&pair.state.base_path, &pair.state.base_ref)?;
+        let (new_working_doc, working_is_virtual) = if let Some(target_ref) = &pair.state.target_ref
+        {
+            (
+                self.get_or_create_git_revision_doc(&pair.state.working_path, target_ref)?,
+                true,
+            )
+        } else if pair.state.working_path.exists() {
+            let id = if let Some(id) = self.non_virtual_document_id_by_path(&pair.state.working_path)
+            {
+                id
+            } else {
+                self.open(&pair.state.working_path, Action::Load)?
+            };
+            (id, false)
+        } else {
+            let mut working_doc = Document::from_git_revision(
+                Vec::new(),
+                &pair.state.working_path,
+                "deleted",
+                None,
+                self.config.clone(),
+                self.syn_loader.clone(),
+            )?;
+            working_doc.set_path(None);
+            if let Some(revision) = working_doc.git_revision.as_mut() {
+                revision.exists_in_revision = false;
+            }
+            (self.new_document(working_doc), true)
+        };
+        let opened_branch = if pair.state.target_ref.is_none() {
+            self.diff_providers
+                .get_current_head_name(&pair.state.working_path)
+                .map(|head| head.load_full().to_string())
+        } else {
+            None
+        };
+
+        if let Some(entry) = self.diff.pair_mut(pair_id) {
+            entry.state.base_doc_id = new_base_doc;
+            entry.state.working_doc_id = new_working_doc;
+            entry.state.close_working_doc_on_close = working_is_virtual;
+            entry.state.opened_branch = opened_branch;
+            entry.state.stale = false;
+        }
+
+        if old_base_doc != new_base_doc
+            && pair.state.close_base_doc_on_close
+            && !self.diff_document_is_referenced(old_base_doc)
+        {
+            let _ = self.close_document(old_base_doc, true);
+        }
+        if old_working_doc != new_working_doc
+            && pair.state.close_working_doc_on_close
+            && !self.diff_document_is_referenced(old_working_doc)
+        {
+            let _ = self.close_document(old_working_doc, true);
+        }
+        self.refresh_comparison_state();
+        Ok(())
+    }
+
+    /// Restore the most relevant parked diff pair for the current view:
+    /// prefers the most recently used pair containing the current buffer,
+    /// falling back to the most recent pair overall.
+    pub fn restore_diff_pair_for_current_view(&mut self) -> Result<bool, Error> {
+        self.prune_dead_diff_pairs();
+        let current_doc = self.tree.get(self.tree.focus).doc;
+        let pair_id = self
+            .diff
+            .pairs
+            .iter()
+            .find(|pair| pair.contains_doc(current_doc))
+            .or_else(|| self.diff.pairs.first())
+            .map(|pair| pair.id);
+        let Some(pair_id) = pair_id else {
+            return Ok(false);
+        };
+        self.open_diff_pair(pair_id)?;
+        Ok(true)
+    }
+
+    /// Close and remove a registered diff pair whether it is active or parked.
+    pub fn close_diff_pair(&mut self, pair_id: crate::diff_view::DiffPairId) -> bool {
+        let active_views: Vec<ViewId> = self
+            .diff
+            .views
+            .iter()
+            .filter(|(_, state)| state.pair_id == Some(pair_id))
+            .map(|(&view_id, _)| view_id)
+            .collect();
+        let mut closed = false;
+        for view_id in active_views {
+            if self.diff.views.contains_key(&view_id) {
+                closed |= self.close_diff_view(view_id);
+            }
+        }
+        if let Some(idx) = self.diff.pairs.iter().position(|pair| pair.id == pair_id) {
+            let pair = self.diff.pairs.remove(idx);
+            self.cleanup_closed_diff_pair_docs(&pair.state);
+            closed = true;
+        }
+        closed
+    }
+
+    /// Close all active and parked diff pairs and release their virtual docs.
+    pub fn close_all_diff_pairs(&mut self) {
+        let active_views: Vec<ViewId> = self.diff.views.keys().copied().collect();
+        for view_id in active_views {
+            self.close_diff_view(view_id);
+        }
+        let parked = std::mem::take(&mut self.diff.pairs);
+        for pair in parked {
+            self.cleanup_closed_diff_pair_docs(&pair.state);
+        }
+    }
+
+    /// Drop the active diff session from `view_id` without removing its pair
+    /// from `self.diff.pairs` or closing revision buffers. Symmetrically
+    /// closes the partner pane whether leaving from base or working side, so
+    /// `view_id` survives full-width.
     fn detach_diff_view(&mut self, view_id: ViewId) {
         if let Some(diff_state) = self.diff.views.remove(&view_id) {
             self.diff.views.remove(&diff_state.base_view_id);
             self.diff.views.remove(&diff_state.working_view_id);
             self.unlink_diff_documents(&diff_state);
             self.sync_diff_alignment_views();
-            if diff_state.is_split()
-                && view_id == diff_state.working_view_id
-                && self.tree.contains(diff_state.base_view_id)
-            {
-                self.close(diff_state.base_view_id);
+            if let Some(partner) = diff_state.paired_view(view_id).filter(|&p| p != view_id) {
+                if self.tree.contains(partner) {
+                    self.close(partner);
+                }
+            }
+            if self.tree.contains(view_id) {
+                self.focus(view_id);
             }
         }
     }
@@ -3997,22 +4413,22 @@ impl Editor {
         if let Some(diff_state) = self.diff.views.remove(&view_id) {
             self.diff.views.remove(&diff_state.base_view_id);
             self.diff.views.remove(&diff_state.working_view_id);
-            // Closing a diff is the end of it: nothing is left to jump back to.
-            self.forget_suspended_diffs(diff_state.base_view_id);
-            self.forget_suspended_diffs(diff_state.working_view_id);
+            // Closing a diff removes its pair from the registry unless another
+            // active view is still showing the same comparison.
+            if let Some(pair_id) = diff_state.pair_id {
+                let still_active = self
+                    .diff
+                    .views
+                    .values()
+                    .any(|other| other.pair_id == Some(pair_id));
+                if !still_active {
+                    self.diff.pairs.retain(|pair| pair.id != pair_id);
+                }
+            }
             self.unlink_diff_documents(&diff_state);
             self.sync_diff_alignment_views();
 
-            if diff_state.close_base_doc_on_close
-                && !self.diff_document_is_referenced(diff_state.base_doc_id)
-            {
-                let _ = self.close_document(diff_state.base_doc_id, true);
-            }
-            if diff_state.close_working_doc_on_close
-                && !self.diff_document_is_referenced(diff_state.working_doc_id)
-            {
-                let _ = self.close_document(diff_state.working_doc_id, true);
-            }
+            self.cleanup_closed_diff_pair_docs(&diff_state);
 
             // Collapse the extra pane only while both panes still exist.
             // Range diffs close both virtual documents, which can already
@@ -4372,6 +4788,63 @@ impl Editor {
         Ok(())
     }
 
+    #[cfg(feature = "git")]
+    fn diff_state_is_stale(&self, state: &crate::diff_view::DiffViewState) -> bool {
+        if state.source != crate::diff_view::DiffViewSource::Git {
+            return false;
+        }
+        let ref_moved = [state.base_doc_id, state.working_doc_id].iter().any(|id| {
+            if *id == state.working_doc_id
+                && state.target_ref.is_none()
+                && state.close_working_doc_on_close
+            {
+                return false; // synthetic empty pane for a deleted file
+            }
+            self.documents
+                .get(id)
+                .and_then(|doc| doc.git_revision.as_ref())
+                .is_some_and(|revision| {
+                    self.diff_providers
+                        .resolve_commit_id(&revision.path, &revision.git_ref)
+                        != revision.commit
+                })
+        });
+        if ref_moved {
+            return true;
+        }
+        // Working-tree comparisons also go stale when switching branches or
+        // when the working file changes/disappears on disk.
+        if state.target_ref.is_none() && !state.working_path.as_os_str().is_empty() {
+            if let Some(opened_branch) = &state.opened_branch {
+                let current_branch = self
+                    .diff_providers
+                    .get_current_head_name(&state.working_path)
+                    .map(|head| head.load_full().to_string());
+                if current_branch.as_deref() != Some(opened_branch.as_str()) {
+                    return true;
+                }
+            }
+            if !state.close_working_doc_on_close {
+                let base_existed = self
+                    .documents
+                    .get(&state.base_doc_id)
+                    .and_then(|doc| doc.git_revision.as_ref())
+                    .is_some_and(|rev| rev.exists_in_revision);
+                if base_existed && !state.working_path.exists() {
+                    return true;
+                }
+                if self
+                    .documents
+                    .get(&state.working_doc_id)
+                    .is_some_and(Document::has_newer_disk_mtime)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn refresh_comparison_state(&mut self) {
         #[cfg(feature = "git")]
         {
@@ -4386,27 +4859,29 @@ impl Editor {
                 if state.source != crate::diff_view::DiffViewSource::Git {
                     continue;
                 }
-                let stale = [state.base_doc_id, state.working_doc_id].iter().any(|id| {
-                    if *id == state.working_doc_id
-                        && state.target_ref.is_none()
-                        && state.close_working_doc_on_close
-                    {
-                        return false; // synthetic empty pane for a deleted file
-                    }
-                    self.documents
-                        .get(id)
-                        .and_then(|doc| doc.git_revision.as_ref())
-                        .is_some_and(|revision| {
-                            self.diff_providers
-                                .resolve_commit_id(&revision.path, &revision.git_ref)
-                                != revision.commit
-                        })
-                });
+                let stale = self.diff_state_is_stale(&state);
                 for id in [state.base_view_id, state.working_view_id] {
                     if let Some(entry) = self.diff.views.get_mut(&id) {
                         self.needs_redraw |= entry.stale != stale;
                         entry.stale = stale;
                     }
+                }
+                if let Some(pair_id) = state.pair_id {
+                    if let Some(pair) = self.diff.pair_mut(pair_id) {
+                        pair.state.stale = stale;
+                    }
+                }
+            }
+            let pair_states: Vec<_> = self
+                .diff
+                .pairs
+                .iter()
+                .map(|pair| (pair.id, self.diff_state_is_stale(&pair.state)))
+                .collect();
+            for (pair_id, stale) in pair_states {
+                if let Some(pair) = self.diff.pair_mut(pair_id) {
+                    self.needs_redraw |= pair.state.stale != stale;
+                    pair.state.stale = stale;
                 }
             }
             let merges: Vec<_> = self

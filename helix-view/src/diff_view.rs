@@ -9,9 +9,12 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 #[derive(Debug, Default)]
 pub struct DiffSession {
     pub views: HashMap<ViewId, DiffViewState>,
-    /// Diffs whose pane was taken to another buffer, oldest first. See
-    /// [`SuspendedDiff`].
-    pub suspended: Vec<SuspendedDiff>,
+    /// Registered diff pairs in MRU order (index 0 is most recent).
+    /// Survives navigating away to plain buffers and switching between diff
+    /// pairs; removed only when explicitly closed (`space m q` / picker
+    /// delete), reset (`space m r`), or when a buffer-diff document is closed.
+    pub pairs: Vec<DiffPair>,
+    pub next_pair_id: u64,
     pub merge_views: HashMap<ViewId, MergeViewState>,
     pub range: Option<DiffRange>,
     pub split_view_override: Option<bool>,
@@ -29,26 +32,71 @@ pub struct DiffSession {
     pub changed_file_request: u64,
 }
 
-/// A diff that one of its panes walked out of by showing another buffer, kept
-/// so that jumping back to the buffer that pane showed puts the diff back.
-///
-/// The pane is the view that survives the walk, so it is also the view that
-/// comes back: a working pane leaves its base pane closed behind it, and a
-/// base pane leaves the working pane in place as a plain view.
-#[derive(Debug, Clone)]
-pub struct SuspendedDiff {
-    pub view_id: ViewId,
-    pub state: DiffViewState,
+impl DiffSession {
+    pub fn alloc_pair_id(&mut self) -> DiffPairId {
+        self.next_pair_id += 1;
+        DiffPairId(self.next_pair_id)
+    }
+
+    pub fn pair(&self, id: DiffPairId) -> Option<&DiffPair> {
+        self.pairs.iter().find(|pair| pair.id == id)
+    }
+
+    pub fn pair_mut(&mut self, id: DiffPairId) -> Option<&mut DiffPair> {
+        self.pairs.iter_mut().find(|pair| pair.id == id)
+    }
+
+    pub fn active_pair_id(&self, view_id: ViewId) -> Option<DiffPairId> {
+        self.views.get(&view_id).and_then(|state| state.pair_id)
+    }
 }
 
-impl SuspendedDiff {
-    /// How many are kept. Each is a few paths and ids, but nothing else ever
-    /// drops one that is never jumped back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DiffPairId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffSide {
+    Base,
+    Working,
+}
+
+/// A first-class comparison pair tracked across plain-buffer jumps and
+/// switches between multiple diff pairs in a single session.
+#[derive(Debug, Clone)]
+pub struct DiffPair {
+    pub id: DiffPairId,
+    pub state: DiffViewState,
+    pub split: bool,
+    pub active_side: DiffSide,
+    pub base_cursor: Option<usize>,
+    pub working_cursor: Option<usize>,
+}
+
+impl DiffPair {
+    /// Maximum number of tracked diff pairs kept in the session registry.
     pub const LIMIT: usize = 32;
 
-    /// The buffer the pane has to come back to for the diff to return.
-    pub fn shown_doc(&self) -> DocumentId {
-        self.state.doc_in_view(self.view_id)
+    /// Whether this pair represents the same logical comparison as `other`.
+    pub fn matches_state(&self, other: &DiffViewState) -> bool {
+        if self.state.source != other.source {
+            return false;
+        }
+        match self.state.source {
+            DiffViewSource::Buffers => {
+                self.state.base_doc_id == other.base_doc_id
+                    && self.state.working_doc_id == other.working_doc_id
+            }
+            DiffViewSource::Git => {
+                self.state.base_path == other.base_path
+                    && self.state.working_path == other.working_path
+                    && self.state.base_ref == other.base_ref
+                    && self.state.target_ref == other.target_ref
+            }
+        }
+    }
+
+    pub fn contains_doc(&self, doc_id: DocumentId) -> bool {
+        self.state.base_doc_id == doc_id || self.state.working_doc_id == doc_id
     }
 }
 
@@ -73,6 +121,7 @@ pub enum DiffViewSource {
 
 #[derive(Debug, Clone)]
 pub struct DiffViewState {
+    pub pair_id: Option<DiffPairId>,
     pub stale: bool,
     pub base_doc_id: DocumentId,
     pub working_doc_id: DocumentId,
@@ -86,6 +135,9 @@ pub struct DiffViewState {
     pub working_path: PathBuf,
     pub base_ref: String,
     pub target_ref: Option<String>,
+    /// Branch/HEAD name when a working-tree Git comparison was opened, used to
+    /// flag the comparison stale if the user switches branches.
+    pub opened_branch: Option<String>,
     pub close_base_doc_on_close: bool,
     pub close_working_doc_on_close: bool,
 }
@@ -99,6 +151,7 @@ impl DiffViewState {
         git_ref: String,
     ) -> Self {
         Self {
+            pair_id: None,
             stale: false,
             base_doc_id,
             working_doc_id,
@@ -111,6 +164,7 @@ impl DiffViewState {
             working_path: PathBuf::new(),
             base_ref: git_ref,
             target_ref: None,
+            opened_branch: None,
             close_base_doc_on_close: false,
             close_working_doc_on_close: false,
         }

@@ -5162,7 +5162,7 @@ mod navigation {
         );
 
         let assert_second_line_aligned = |app: &Application, stage: &str| {
-            let rows = app.rendered_text();
+            let rows = app.screen_rows();
             let matching_rows: Vec<(usize, &String)> = rows
                 .iter()
                 .enumerate()

@@ -1110,8 +1110,145 @@ pub fn review_toggle_collapse(cx: &mut Context) {
     };
     if let Some(thread) = cx.editor.diff.reviews.get_mut(id) {
         thread.collapsed = !thread.collapsed;
+        if thread.collapsed {
+            thread.select = None;
+        }
     }
     crate::review_agent::schedule_save();
+}
+
+/// Whether the cursor is focused on a non-editable review box (not composing).
+fn is_reading_box(cx: &mut Context) -> bool {
+    cx.editor.diff.reviews.composing.is_none() && is_focused(cx)
+}
+
+/// `z a` while focused on a review box (and not typing into the comment input)
+/// folds or unfolds that thread. Returns `true` when it handled the key.
+pub fn review_toggle_collapse_focused(cx: &mut Context) -> bool {
+    if !is_reading_box(cx) {
+        return false;
+    }
+    review_toggle_collapse(cx);
+    true
+}
+
+pub fn review_fold_toggle(cx: &mut Context) {
+    if !review_toggle_collapse_focused(cx) {
+        cx.editor.diff.reviews.focused = None;
+    }
+}
+
+/// `z a` on a focused review box folds/unfolds that thread; elsewhere it
+/// toggles code folding.
+pub fn review_fold_or_toggle_fold(cx: &mut Context) {
+    if !review_toggle_collapse_focused(cx) {
+        cx.editor.diff.reviews.focused = None;
+        super::toggle_fold(cx);
+    }
+}
+
+/// `Space c` on a focused review box opens a reply/draft editor; elsewhere it
+/// toggles code comments.
+pub fn review_add_or_toggle_comments(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_add(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::toggle_comments(cx);
+    }
+}
+
+/// `D` on a focused review box deletes the whole thread; elsewhere it is a no-op.
+pub fn review_delete_thread_focused(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_delete(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+    }
+}
+
+/// `Space D` on a focused review box deletes the whole thread; elsewhere it
+/// opens the workspace diagnostics picker.
+pub fn review_delete_or_workspace_diagnostics(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_delete(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::lsp::workspace_diagnostics_picker(cx);
+    }
+}
+
+/// `Space J` on a focused review box opens the all-comments picker; elsewhere
+/// it is a no-op.
+pub fn review_picker_all_focused(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_comment_picker_all(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+    }
+}
+
+/// `J` on a focused review box opens the all-comments picker; elsewhere it joins selections.
+pub fn review_picker_all_or_join_selections(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_comment_picker_all(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::join_selections(cx);
+    }
+}
+
+/// `Space S` on a focused review box sends all pending drafts; elsewhere it
+/// opens the workspace symbol picker.
+pub fn review_send_all_or_workspace_symbol_picker(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_send_all(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::lsp_or_syntax_workspace_symbol_picker(cx);
+    }
+}
+
+/// `S` on a focused review box sends all pending drafts; elsewhere it splits selections.
+pub fn review_send_all_or_split_selection(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_send_all(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::split_selection(cx);
+    }
+}
+
+/// `t` on a focused review box toggles collapse; elsewhere it finds till char.
+pub fn review_toggle_collapse_or_find_till_char(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_toggle_collapse(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::find_till_char(cx);
+    }
+}
+
+/// `Space j` on a focused review box opens the file-comments picker; elsewhere
+/// it opens the jumplist picker.
+pub fn review_picker_file_or_jumplist(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_comment_picker_file(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::jumplist_picker(cx);
+    }
+}
+
+/// `Space h` on a focused review box hides review boxes; elsewhere it selects
+/// symbol references.
+pub fn review_toggle_visible_or_select_references(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_toggle_visible(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::lsp::select_references_to_symbol_under_cursor(cx);
+    }
 }
 
 /// Hide or show every review box. The conversations are untouched: this only
@@ -1506,6 +1643,53 @@ pub fn review_copy_or_yank_main_to_clipboard(cx: &mut Context) {
     }
 }
 
+/// Copy a thread's conversation UUID to the system clipboard and highlight it
+/// in the box header. Returns `false` if the thread has no conversation id yet.
+fn copy_thread_id(editor: &mut Editor, thread_id: ThreadId) -> bool {
+    let Some(id) = editor
+        .diff
+        .reviews
+        .get(thread_id)
+        .and_then(|thread| thread.agent_session.clone())
+    else {
+        return false;
+    };
+    match editor.registers.write('+', vec![id]) {
+        Ok(()) => {
+            if let Some(thread) = editor.diff.reviews.get_mut(thread_id) {
+                thread.id_marked = true;
+            }
+            editor.set_status("Copied conversation id to the clipboard");
+        }
+        Err(err) => editor.set_error(err.to_string()),
+    }
+    true
+}
+
+/// `Space-m-R Y`: copy the conversation UUID of the review thread at the cursor
+/// to the system clipboard.
+pub fn review_copy_id(cx: &mut Context) {
+    let Some(id) = thread_at_cursor(cx) else {
+        cx.editor.set_error("No review comment on this line");
+        return;
+    };
+    if !copy_thread_id(cx.editor, id) {
+        cx.editor
+            .set_error("This thread has no conversation id yet");
+    }
+}
+
+/// `Space Y` on a focused review box copies the thread's conversation UUID to
+/// the clipboard; elsewhere it yanks the main selection to the clipboard.
+pub fn review_copy_id_or_yank_main_to_clipboard(cx: &mut Context) {
+    if is_reading_box(cx) {
+        review_copy_id(cx);
+    } else {
+        cx.editor.diff.reviews.focused = None;
+        super::yank_main_selection_to_clipboard(cx);
+    }
+}
+
 /// `gf` on a focused box opens the path the in-box cursor is on, as `gf` does
 /// on text. Anywhere else it is `gf`.
 pub fn review_goto_file_or_goto_file(cx: &mut Context) {
@@ -1880,18 +2064,7 @@ fn copy_header_id(editor: &mut Editor, hit: &helix_view::review::BoxHit, column:
     if !(start..end).contains(&col) {
         return;
     }
-    let Some(id) = thread.agent_session.clone() else {
-        return;
-    };
-    match editor.registers.write('+', vec![id]) {
-        Ok(()) => {
-            if let Some(thread) = editor.diff.reviews.get_mut(hit.thread) {
-                thread.id_marked = true;
-            }
-            editor.set_status("Copied conversation id to the clipboard");
-        }
-        Err(err) => editor.set_error(err.to_string()),
-    }
+    copy_thread_id(editor, hit.thread);
 }
 
 /// The pointer moving with the button down. The first move is what turns the
@@ -2430,6 +2603,7 @@ pub fn goto_prev_review_comment(cx: &mut Context) {
 /// One row of the review comment picker.
 struct CommentPick {
     stop: ReviewStop,
+    collapsed: bool,
     /// Where it is, as the picker shows it: the line alone for this file,
     /// the path too when listing every file.
     location: String,
@@ -2481,6 +2655,7 @@ fn comment_pick(editor: &Editor, stop: ReviewStop, with_path: bool) -> Option<Co
         format!("{}{rev}", stop.line + 1)
     };
     Some(CommentPick {
+        collapsed: thread.collapsed,
         location,
         state: state.join(" · "),
         text,
@@ -2529,6 +2704,9 @@ fn review_comment_picker(cx: &mut Context, all: bool) {
     }
 
     let columns = [
+        PickerColumn::new("flags", |item: &CommentPick, _| {
+            if item.collapsed { "+" } else { "" }.into()
+        }),
         PickerColumn::new(
             if all { "location" } else { "line" },
             |item: &CommentPick, _| item.location.as_str().into(),
@@ -2537,7 +2715,7 @@ fn review_comment_picker(cx: &mut Context, all: bool) {
         PickerColumn::new("state", |item: &CommentPick, _| item.state.as_str().into()),
     ];
 
-    let picker = Picker::new(columns, 1, items, (), |cx, item: &CommentPick, action| {
+    let picker = Picker::new(columns, 2, items, (), |cx, item: &CommentPick, action| {
         let stop = &item.stop;
         let shown = match action {
             Action::Replace => show_stop(cx.editor, stop),

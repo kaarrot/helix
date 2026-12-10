@@ -5253,4 +5253,293 @@ mod navigation {
         harness.close(&mut app).await?;
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn za_folds_and_unfolds_focused_review_thread_only() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), "alpha\nbeta\ngamma\n")?;
+        let mut app = AppBuilder::new().with_file(file.path(), None).build()?;
+        let mut harness = AppTestHarness::new();
+
+        assert!(harness.send_keys(&mut app, "<space>mRcinitial note<C-s>").await?);
+        let id = app.editor.diff.reviews.iter().next().unwrap().id;
+        assert!(app.editor.diff.reviews.focused.is_none());
+        assert!(!app.editor.diff.reviews.get(id).unwrap().collapsed);
+
+        // On the code line (not focused on the reply box), `za` leaves the thread open.
+        assert!(harness.send_keys(&mut app, "za").await?);
+        assert!(
+            !app.editor.diff.reviews.get(id).unwrap().collapsed,
+            "`za` on a code line must not fold the review thread"
+        );
+
+        // Focus the reply box: `za` folds it while keeping focus, and `za` again unfolds it.
+        assert!(harness.send_keys(&mut app, "j").await?);
+        assert_eq!(app.editor.diff.reviews.focused, Some(id));
+        assert!(harness.send_keys(&mut app, "za").await?);
+        assert!(
+            app.editor.diff.reviews.get(id).unwrap().collapsed,
+            "`za` on a focused reply should fold the thread"
+        );
+        assert_eq!(
+            app.editor.diff.reviews.focused,
+            Some(id),
+            "folding via `za` should keep the thread focused"
+        );
+        assert!(harness.send_keys(&mut app, "za").await?);
+        assert!(
+            !app.editor.diff.reviews.get(id).unwrap().collapsed,
+            "`za` on a focused folded thread should unfold it"
+        );
+
+        // While editing in the comment composer, typing `za` writes text rather than folding.
+        assert!(harness.send_keys(&mut app, "c za<C-s>").await?);
+        assert!(!app.editor.diff.reviews.get(id).unwrap().collapsed);
+        assert_eq!(
+            app.editor.diff.reviews.get(id).unwrap().draft.as_deref(),
+            Some("initial note za")
+        );
+
+        harness.close(&mut app).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn comment_picker_marks_folded_threads_with_plus() -> anyhow::Result<()> {
+        let repo = GitRepoFixture::new()?;
+        repo.write_file("note.rs", "one\ntwo\nthree\n")?;
+        repo.commit_all("initial")?;
+        let _cwd = CwdGuard::enter(repo.path()).await?;
+
+        let mut app = AppBuilder::new().with_file(repo.file("note.rs"), None).build()?;
+        let mut harness = AppTestHarness::new();
+
+        assert!(harness.send_keys(&mut app, "<space>mRcfolded thread<C-s>").await?);
+        // Focus the first thread and fold it with `za`.
+        assert!(harness.send_keys(&mut app, "jza").await?);
+
+        place_cursor(&mut app, 2);
+        assert!(harness.send_keys(&mut app, "<space>mRcopen thread<C-s>").await?);
+
+        assert!(harness.send_keys(&mut app, "<space>mRJ").await?);
+        let rows = app.screen_rows();
+        let header_idx = rows
+            .iter()
+            .position(|row| row.contains("flags") && row.contains("location"))
+            .unwrap_or_else(|| panic!("picker header missing:\n{}", rows.join("\n")));
+        let picker_rows = &rows[header_idx + 1..];
+        let folded_row = picker_rows
+            .iter()
+            .find(|row| row.contains("folded thread"))
+            .unwrap_or_else(|| panic!("folded thread missing from picker:\n{}", rows.join("\n")));
+        let open_row = picker_rows
+            .iter()
+            .find(|row| row.contains("open thread"))
+            .unwrap_or_else(|| panic!("open thread missing from picker:\n{}", rows.join("\n")));
+
+        let folded_prefix = folded_row.split("folded thread").next().unwrap();
+        let open_prefix = open_row.split("open thread").next().unwrap();
+        assert!(
+            folded_prefix.contains('+'),
+            "folded thread should be marked with `+`, got: {folded_row:?}"
+        );
+        assert!(
+            !open_prefix.contains('+'),
+            "unfolded thread must not be marked with `+`, got: {open_row:?}"
+        );
+
+        // Dismiss picker and verify filtering by `%flags +` lands on the folded thread.
+        assert!(harness.send_keys(&mut app, "<esc><space>mRJ%flags +<ret>").await?);
+        assert_eq!(focused_cursor_line(&app), 0);
+
+        harness.close(&mut app).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn focused_review_box_supports_direct_and_space_shortcuts() -> anyhow::Result<()> {
+        let repo = GitRepoFixture::new()?;
+        repo.write_file("alpha.rs", "alpha\nbeta\ngamma\n")?;
+        repo.write_file("beta.rs", "first\nsecond\n")?;
+        repo.commit_all("initial")?;
+        let _cwd = CwdGuard::enter(repo.path()).await?;
+
+        let mut app = AppBuilder::new()
+            .with_file(repo.file("beta.rs"), None)
+            .build()?;
+        let mut harness = AppTestHarness::new();
+        assert!(harness.send_keys(&mut app, "<space>mRcbeta note<C-s>").await?);
+
+        let open_alpha = format!(":open {}<ret>", repo.file("alpha.rs").display());
+        assert!(harness.send_keys(&mut app, &open_alpha).await?);
+        assert!(harness.send_keys(&mut app, "<space>mRcalpha one<C-s>").await?);
+        place_cursor(&mut app, 2);
+        assert!(harness.send_keys(&mut app, "<space>mRcalpha three<C-s>").await?);
+        let three_id = app
+            .editor
+            .diff
+            .reviews
+            .iter()
+            .find(|t| t.draft.as_deref() == Some("alpha three"))
+            .unwrap()
+            .id;
+        // Give `three_id` a prior message so `D` proves whole-thread deletion.
+        app.editor
+            .diff
+            .reviews
+            .get_mut(three_id)
+            .unwrap()
+            .messages
+            .push(helix_view::review::Message {
+                role: helix_view::review::Role::User,
+                text: "earlier question".into(),
+                created_at: std::time::SystemTime::now(),
+            });
+
+        // Unfocused on code: `D` does not delete the thread on this line.
+        assert!(app.editor.diff.reviews.focused.is_none());
+        assert!(harness.send_keys(&mut app, "D").await?);
+        assert!(app.editor.diff.reviews.get(three_id).is_some());
+
+        // Focus `alpha three` box: `t` and `Space t` fold and unfold it while keeping focus.
+        assert!(harness.send_keys(&mut app, "j").await?);
+        assert_eq!(app.editor.diff.reviews.focused, Some(three_id));
+        assert!(harness.send_keys(&mut app, "t").await?);
+        assert!(app.editor.diff.reviews.get(three_id).unwrap().collapsed);
+        assert!(harness.send_keys(&mut app, "<space>t").await?);
+        assert!(!app.editor.diff.reviews.get(three_id).unwrap().collapsed);
+
+        // `Space c` opens the reply composer on the focused thread.
+        assert!(harness.send_keys(&mut app, "<space>cfollowup<C-s>").await?);
+        assert_eq!(
+            app.editor.diff.reviews.get(three_id).unwrap().draft.as_deref(),
+            Some("followup")
+        );
+        // Re-focus `three_id` (`C-s` closed the composer and returned to the code line).
+        assert!(harness.send_keys(&mut app, "j").await?);
+        assert_eq!(app.editor.diff.reviews.focused, Some(three_id));
+
+        // `Space j` opens this file's comment picker and jumps to `alpha one`.
+        assert!(harness.send_keys(&mut app, "<space>jalpha one<ret>").await?);
+        assert_eq!(focused_file_name(&app), "alpha.rs");
+        assert_eq!(focused_cursor_line(&app), 0);
+        assert!(app.editor.diff.reviews.focused.is_some());
+
+        // `J` opens the all-comments picker and jumps to `beta.rs`, and `Space J` jumps back.
+        assert!(harness.send_keys(&mut app, "Jbeta note<ret>").await?);
+        assert_eq!(focused_file_name(&app), "beta.rs");
+        let beta_id = app.editor.diff.reviews.focused.unwrap();
+        assert!(harness.send_keys(&mut app, "<space>Jalpha one<ret>").await?);
+        assert_eq!(focused_file_name(&app), "alpha.rs");
+        assert!(harness.send_keys(&mut app, "<space>Jbeta note<ret>").await?);
+        assert_eq!(app.editor.diff.reviews.focused, Some(beta_id));
+
+        // `S` and `Space S` trigger send-all (not `split_selection` / workspace symbol picker).
+        let ids: Vec<_> = app.editor.diff.reviews.iter().map(|t| t.id).collect();
+        for id in ids {
+            if let Some(thread) = app.editor.diff.reviews.get_mut(id) {
+                thread.draft = None;
+            }
+        }
+        assert!(harness.send_keys(&mut app, "S").await?);
+        assert_eq!(
+            app.editor.get_status().map(|(msg, _)| msg.as_ref()),
+            Some("No drafts to send")
+        );
+        assert!(harness.send_keys(&mut app, "<space>S").await?);
+        assert_eq!(
+            app.editor.get_status().map(|(msg, _)| msg.as_ref()),
+            Some("No drafts to send")
+        );
+
+        // `Space h` hides review boxes and clears focus.
+        assert!(harness.send_keys(&mut app, "<space>h").await?);
+        assert!(app.editor.diff.reviews.hidden);
+        assert!(app.editor.diff.reviews.focused.is_none());
+
+        // Show boxes again, jump back to `three_id`, and `Space D` deletes the whole thread.
+        assert!(harness.send_keys(&mut app, "<space>mRh").await?);
+        assert!(harness.send_keys(&mut app, "<space>mRJearlier question<ret>").await?);
+        assert_eq!(app.editor.diff.reviews.focused, Some(three_id));
+        assert!(harness.send_keys(&mut app, "<space>D").await?);
+        assert!(app.editor.diff.reviews.get(three_id).is_none());
+        assert!(app.editor.diff.reviews.focused.is_none());
+
+        // Add another thread and verify bare `D` also deletes the whole focused thread.
+        assert!(harness.send_keys(&mut app, "<space>mRctemp note<C-s>jD").await?);
+        assert!(app.editor.diff.reviews.focused.is_none());
+
+        // Outside a focused box, `J` still joins lines, `t` still runs find_till_char,
+        // and `Space c` still toggles code comments.
+        place_cursor(&mut app, 0);
+        assert!(harness.send_keys(&mut app, "tp").await?);
+        let view = app.editor.tree.get(app.editor.tree.focus);
+        let doc = app.editor.document(view.doc).unwrap();
+        let col = doc.selection(view.id).primary().cursor(doc.text().slice(..));
+        assert_eq!(col, 1, "`t` on code should move till `p` in `alpha`");
+        assert!(harness.send_keys(&mut app, "J").await?);
+        let doc = app.editor.document(app.editor.tree.get(app.editor.tree.focus).doc).unwrap();
+        assert_eq!(doc.text().line(0).to_string(), "alpha beta\n");
+        assert!(harness.send_keys(&mut app, "<space>c").await?);
+        let doc = app.editor.document(app.editor.tree.get(app.editor.tree.focus).doc).unwrap();
+        assert_eq!(doc.text().line(0).to_string(), "// alpha beta\n");
+
+        harness.close(&mut app).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copy_thread_uuid_with_space_m_r_y_and_space_y() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), "alpha\nbeta\n")?;
+        let mut app = AppBuilder::new().with_file(file.path(), None).build()?;
+        let mut harness = AppTestHarness::new();
+
+        let read_clipboard = |app: &Application| -> Vec<String> {
+            app.editor
+                .registers
+                .read('+', &app.editor)
+                .map(|values| values.map(|value| value.to_string()).collect())
+                .unwrap_or_default()
+        };
+
+        assert!(harness.send_keys(&mut app, "<space>mRcfirst draft<C-s>").await?);
+        let id = app.editor.diff.reviews.iter().next().unwrap().id;
+
+        // Before the thread has been sent, there is no conversation UUID yet.
+        assert!(harness.send_keys(&mut app, "<space>mRY").await?);
+        assert_eq!(
+            app.editor.get_status().map(|(msg, _)| msg.as_ref()),
+            Some("This thread has no conversation id yet")
+        );
+
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        app.editor
+            .diff
+            .reviews
+            .get_mut(id)
+            .unwrap()
+            .agent_session = Some(uuid.to_string());
+
+        // `Space m R Y` copies the thread UUID even from the code line.
+        assert!(app.editor.diff.reviews.focused.is_none());
+        assert!(harness.send_keys(&mut app, "<space>mRY").await?);
+        assert_eq!(read_clipboard(&app), vec![uuid.to_string()]);
+        assert!(app.editor.diff.reviews.get(id).unwrap().id_marked);
+
+        // Outside a focused box, `Space Y` yanks the main selection instead.
+        app.editor.diff.reviews.get_mut(id).unwrap().id_marked = false;
+        assert!(harness.send_keys(&mut app, "w<space>Y").await?);
+        assert_ne!(read_clipboard(&app), vec![uuid.to_string()]);
+        assert!(!app.editor.diff.reviews.get(id).unwrap().id_marked);
+
+        // Focused on the review box, `Space Y` copies the thread UUID and keeps focus.
+        assert!(harness.send_keys(&mut app, "j<space>Y").await?);
+        assert_eq!(app.editor.diff.reviews.focused, Some(id));
+        assert_eq!(read_clipboard(&app), vec![uuid.to_string()]);
+        assert!(app.editor.diff.reviews.get(id).unwrap().id_marked);
+
+        harness.close(&mut app).await?;
+        Ok(())
+    }
 }

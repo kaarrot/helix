@@ -248,6 +248,7 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "n" => dap_next,
                 "j" => dap_goto_line,
                 "p" => dap_evaluate,
+                "D" => dap_console_toggle,
                 "C-d" => dap_console_focus,
                 "?" => dap_console_help,
                 ":" => command_mode,

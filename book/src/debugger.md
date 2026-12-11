@@ -119,31 +119,35 @@ after the `(hx)` prompt, takes the next command. Stepping, jumping and
 inspecting all happen from there, while the source view beside it follows the
 current frame and stops at the breakpoints set in the gutter.
 
-`Ctrl-d` in the debug menu opens it in a split under the source, ready to type.
-Once it is visible, `Ctrl-d` switches between source and console, keeping both
-panes open. Returning to the console puts you on the input line in insert mode;
-returning to source restores the debug menu if it was active. The key also
-works from ordinary normal mode while the console is visible, taking the place
-of half-page down until it is hidden.
+`D` in the debug menu opens or hides the console in a split under the source,
+keeping its transcript when hidden; `D` from normal mode inside the console
+(or `<space>G D` from anywhere) hides it and restores the sticky debug menu.
+`Ctrl-d` opens the console or, while it is visible, switches focus between
+source and console while keeping both panes open. Returning to the console puts
+you on the input line in insert mode; switching to source leaves you in normal
+mode so `hjkl` and ordinary motions work. `Ctrl-d` works from ordinary normal
+mode while the console is visible, taking the place of half-page down until it
+is hidden.
 
 `:debug-console` opens and focuses it, `:debug-console-hide` hides it while
 keeping the transcript, and `:debug-console-toggle` shows or hides it from either
 pane. `:` works from the debug menu. The focus command is `dap_console_focus`;
 the explicit visibility commands are `dap_console_hide` and `dap_console_toggle`.
-A command rebound to a plain character in the debug menu types that character
-in insert mode and acts as a command only from normal mode.
+Because `D` (or any command rebound to a plain character in the debug menu) is a
+normal letter, it types on the input line in insert mode and acts as a command
+only from normal mode.
 
-Using the console does not leave debug mode: while it has focus, the debug menu
-is set aside so keys type and move as usual, and once focus leaves the console
-the menu is back as you left it — for `s t` to switch thread, for instance. The
-debug menu can also be opened from inside the console with `<space>G`; `Esc`
-closes it again. `Ctrl-w` window commands work while the debug menu is active.
-While the console is visible, the menu uses a compact hint line so the transcript
-stays visible; `?` in the menu opens console help.
+While the console is open, the sticky debug menu is set aside so ordinary keys
+work in both the console and the source; hiding the console brings the debug
+menu back automatically. The debug menu can still be opened at any time with
+`<space>G` (and closed with `Esc`), and `Ctrl-w` window commands work while the
+debug menu is active. While the console is visible, an explicitly opened debug
+menu uses a compact hint line so the transcript stays visible; `?` in the menu
+opens console help.
 
 The console is labelled `[Debug Console]`, with the selected frame in its status
 line. Its mode says `INPUT` while typing and `BROWSE` while reading the transcript.
-The console keeps Helix's modes: focusing it with `Ctrl-d`, the toggle, or
+The console keeps Helix's modes: opening or focusing it with `D`, `Ctrl-d`, or
 `:debug-console` puts you in insert mode. Reaching it through window navigation,
 with `Ctrl-w j` or a mouse click, or pressing `Esc` while typing, leaves you in
 normal mode, where keys are editor commands: `n` searches, `x` selects a line.
@@ -156,8 +160,9 @@ Press `i` or `a` to type; the cursor moves to the end of the `(hx)` line first.
 | `Up`, `Down` (also `Ctrl-p`, `Ctrl-n`)      | Walk the shared eval history; returning to the newest entry restores the unfinished line and its cursor |
 | `Tab`                                       | Complete from the debugger in the selected frame — `p obj.` then `Tab` lists `obj`'s members. Nothing pops up on its own |
 | `Esc`                                       | Normal mode inside the console, to move around the output     |
-| `Esc` in normal mode                        | Back to the source, in the debug menu; the console stays open |
-| `Ctrl-d`                                    | Switch focus to source, keeping the console open; from source, switch back ready to type |
+| `Esc` in normal mode                        | Back to the source in normal mode; the console stays open     |
+| `Ctrl-d`                                    | Switch focus to source in normal mode, keeping the console open; from source, switch back ready to type |
+| `D` in normal mode (or `<space>G D`)        | Hide the console and restore the sticky debug menu            |
 | `gF` in normal mode                         | Show the `file:line` under the cursor in the source view, staying in the console |
 
 Typing always happens on the input line: entering insert mode anywhere in the
@@ -188,8 +193,8 @@ step, jump or frame change takes the source view back to the current frame.
 `gF` works the same in any buffer, showing the place in the view beside it.
 
 The console is never counted as unsaved, so it does not hold up `:q`, and it
-survives having another file opened in its window; `Ctrl-d` brings it back with
-its transcript.
+survives having another file opened in its window; `D` or `Ctrl-d` in the debug
+menu brings it back with its transcript.
 
 The console understands pdb's commands, plus `i` and `o` for step in and out as
 in the debug menu:

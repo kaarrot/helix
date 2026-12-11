@@ -61,11 +61,15 @@ pub struct EditorView {
     spinners: ProgressSpinners,
     /// Tracks if the terminal window is focused by reaction to terminal focus events
     terminal_focused: bool,
-    /// The sticky debug menu, set aside while the debug console has focus so keys
-    /// type and move there, and put back when focus leaves it.
+    /// The sticky debug menu, set aside while the debug console is on screen so
+    /// normal editing and navigation keys work in both the console and the
+    /// source, and put back once the console is hidden.
     parked_sticky: Option<KeyTrieNode>,
-    /// Whether the debug console had focus at the last look, to tell focus moving
-    /// into or out of it from a sticky menu entered while inside.
+    /// Whether the debug console was visible on screen at the last look, to tell
+    /// opening and hiding from a sticky menu entered while it is open.
+    console_was_visible: bool,
+    /// Whether the debug console had focus at the last look, so a sticky menu
+    /// opened in the source is set aside when focus moves back into the console.
     console_had_focus: bool,
     /// Temporarily suspends the debug menu for an ordinary window command.
     window_sticky: Option<KeyTrieNode>,
@@ -104,6 +108,7 @@ impl EditorView {
             spinners: ProgressSpinners::default(),
             terminal_focused: true,
             parked_sticky: None,
+            console_was_visible: false,
             console_had_focus: false,
             window_sticky: None,
         }
@@ -1175,40 +1180,48 @@ impl EditorView {
         None
     }
 
-    /// Parks the sticky debug menu while the debug console has focus, and puts it
-    /// back once focus has moved elsewhere -- so using the console never leaves
-    /// debug mode.
+    /// Parks the sticky debug menu while the debug console is on screen, and puts
+    /// it back once the console is hidden -- so switching between the console and
+    /// the source leaves normal navigation (`hjkl`, etc.) working, while hiding
+    /// the console returns to debug mode.
     ///
-    /// Only the move in and out does this. A sticky menu entered from inside the
-    /// console, `<space>G` or `Z`, works there as anywhere else.
+    /// A sticky menu entered while the console is open (`<space>G` or `Z`) works
+    /// as usual, and is set aside if focus moves back into the console.
     fn sync_dap_console_sticky(&mut self, editor: &mut Editor) {
+        let visible = editor.is_dap_console_visible();
         let focused = editor.is_dap_console_focused();
-        match (self.console_had_focus, focused) {
-            (false, true) => {
-                if let Some(sticky) = self.keymaps.sticky.take() {
-                    self.parked_sticky = Some(sticky);
-                    editor.autoinfo = None;
+
+        if (!self.console_was_visible && visible) || (!self.console_had_focus && focused) {
+            if let Some(sticky) = self.keymaps.sticky.take() {
+                self.parked_sticky = Some(sticky);
+                editor.autoinfo = None;
+            }
+        } else if self.console_was_visible && !visible {
+            // A menu already open (e.g. `<space>G` when pressing `D`) wins.
+            if let Some(sticky) = self.parked_sticky.take() {
+                if self.keymaps.sticky.is_none() {
+                    editor.autoinfo = Some(sticky.infobox());
+                    self.keymaps.sticky = Some(sticky);
                 }
             }
-            (true, false) => {
-                // A menu entered inside the console and still open wins.
-                if let Some(sticky) = self.parked_sticky.take() {
-                    if self.keymaps.sticky.is_none() {
-                        editor.autoinfo = Some(sticky.infobox());
-                        self.keymaps.sticky = Some(sticky);
-                    }
-                }
-            }
-            _ => (),
         }
+
+        self.console_was_visible = visible;
         self.console_had_focus = focused;
+    }
+
+    fn dap_debug_menu(&self) -> Option<KeyTrieNode> {
+        self.keymaps.map()[&Mode::Normal]
+            .search(&[key!(' '), key!('G')])
+            .and_then(KeyTrie::node)
+            .cloned()
     }
 
     /// The console focus or visibility command bound to `key` in the debug menu.
     /// A rebinding there is honored from the console too.
     ///
-    /// A toggle bound to a plain character, `x` say, is text while typing: it only
-    /// closes the console from normal mode.
+    /// A toggle bound to a plain character, `D` by default, is text while typing:
+    /// it only closes the console from normal mode.
     fn dap_console_key_command(
         &self,
         mode: Mode,
@@ -1231,10 +1244,7 @@ impl EditorView {
         };
         match &self.parked_sticky {
             Some(node) => command(node),
-            None => self.keymaps.map()[&Mode::Normal]
-                .search(&[key!(' '), key!('G')])
-                .and_then(KeyTrie::node)
-                .and_then(command),
+            None => self.dap_debug_menu().as_ref().and_then(command),
         }
     }
 
@@ -1245,9 +1255,9 @@ impl EditorView {
         })
     }
 
-    /// The keys that belong to the debug console rather than to editing: the
-    /// toggle, and on the input line `<ret>`, history and completion. Returns
-    /// whether the key was taken.
+    /// The keys that belong to the debug console rather than to editing: focus
+    /// and visibility shortcuts, and on the input line `<ret>`, history and
+    /// completion. Returns whether the key was taken.
     fn handle_dap_console_key(
         &mut self,
         cx: &mut commands::Context,
@@ -1260,16 +1270,28 @@ impl EditorView {
         if let Some(command) = self.dap_console_key_command(mode, key).filter(|command| {
             self.keymaps.pending().is_empty()
                 && self.on_next_key.is_none()
+                && self.keymaps.sticky.as_ref().is_none_or(Self::is_debug_menu)
                 && (focused
                     || (mode != Mode::Insert
                         && command.name() == "dap_console_focus"
-                        && cx.editor.is_dap_console_visible()
-                        && self.keymaps.sticky.as_ref().is_none_or(Self::is_debug_menu)))
+                        && cx.editor.is_dap_console_visible()))
         }) {
             if self.completion.is_some() {
                 self.clear_completion(cx.editor);
             }
             command.execute(cx);
+            if command.name() == "dap_console_focus" && !cx.editor.is_dap_console_focused() {
+                if let Some(sticky) = self.keymaps.sticky.take() {
+                    self.parked_sticky = Some(sticky);
+                    cx.editor.autoinfo = None;
+                }
+            } else if matches!(command.name(), "dap_console_toggle" | "dap_console_hide")
+                && !cx.editor.is_dap_console_visible()
+                && self.parked_sticky.is_none()
+                && self.keymaps.sticky.is_none()
+            {
+                self.parked_sticky = self.dap_debug_menu();
+            }
             let new_mode = cx.editor.mode();
             if new_mode != mode {
                 helix_event::dispatch(OnModeSwitch {
@@ -2620,11 +2642,11 @@ impl Component for EditorView {
 
         if cx.editor.status_msg.is_none() {
             let hint = if compact_debug {
-                Some("Debug · n next · i in · o out · p eval · v vars · C-d console · C-w window · Esc browse · ? help".to_string())
+                Some("Debug · n next · i in · o out · p eval · v vars · C-d console · D hide · C-w window · Esc browse · ? help".to_string())
             } else if cx.editor.is_dap_console_focused() {
                 Some(match cx.editor.mode() {
                     Mode::Insert => "Enter run · Up/Down history · Tab complete · C-d source · Esc browse · h help",
-                    _ => "i input · gF preview · C-d source · Esc source · :debug-console-hide",
+                    _ => "i input · gF preview · C-d source · D hide · Esc source",
                 }.to_string())
             } else {
                 None

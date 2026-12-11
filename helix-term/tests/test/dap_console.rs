@@ -176,12 +176,13 @@ async fn console_opens_from_the_debug_menu_and_keeps_it() -> anyhow::Result<()> 
     assert!(console_text(editor).ends_with("\n(hx) "));
 
     // Esc leaves insert mode within the console; a second Esc returns to the
-    // source, back in the debug menu, with the console still on screen.
+    // source in normal mode, leaving the console on screen and the debug menu
+    // parked so motions work.
     let editor = session.keys("<esc><esc>").await?;
     assert!(!editor.is_dap_console_focused());
     assert_eq!(Mode::Normal, editor.mode());
     assert_eq!(2, editor.tree.views().count());
-    assert!(editor.autoinfo.is_some());
+    assert!(editor.autoinfo.is_none());
 
     // Ctrl-d switches focus without changing the split layout.
     let editor = session.keys("<C-d>").await?;
@@ -193,16 +194,18 @@ async fn console_opens_from_the_debug_menu_and_keeps_it() -> anyhow::Result<()> 
     assert_eq!(Mode::Normal, editor.mode());
     assert_eq!(2, editor.tree.views().count());
     assert!(editor.dap_console_doc().is_some());
-    assert!(editor.autoinfo.is_some());
+    assert!(editor.autoinfo.is_none());
 
     // Shown again, the transcript is where it was left.
     let editor = session.keys("<C-d>").await?;
     assert!(console_text(editor).starts_with(&format!("{NO_SESSION}stdout line\n")));
 
+    // Hiding the console brings the parked debug menu back.
     let editor = session.keys("<esc>:debug-console-hide<ret>").await?;
     assert!(!editor.is_dap_console_focused());
     assert_eq!(1, editor.tree.views().count());
     assert!(editor.dap_console_doc().is_some());
+    assert!(editor.autoinfo.is_some());
 
     session.quit().await
 }
@@ -251,9 +254,16 @@ async fn the_command_line_works_from_the_debug_menu() -> anyhow::Result<()> {
     let editor = session.keys("bcn").await?;
     assert_eq!(format!("{NO_SESSION}(hx) bcn"), console_text(editor));
 
-    // Back at the source, the debug menu is still there.
+    // Back at the source while the console stays open, the debug menu stays parked.
     let editor = session.keys("<esc><esc>").await?;
     assert!(!editor.is_dap_console_focused());
+    assert!(editor.is_dap_console_visible());
+    assert!(editor.autoinfo.is_none());
+
+    // Hiding the console brings the debug menu back.
+    let editor = session.keys("<space>GD").await?;
+    assert!(!editor.is_dap_console_visible());
+    assert_eq!(1, editor.tree.views().count());
     assert!(editor.autoinfo.is_some());
 
     session.quit().await
@@ -545,10 +555,24 @@ async fn gf_shows_a_file_line_from_the_transcript_beside_the_console() -> anyhow
 
 #[tokio::test(flavor = "multi_thread")]
 async fn focus_and_window_navigation_keep_both_panes_open() -> anyhow::Result<()> {
-    let (mut session, _file) = Session::new()?;
-    session.keys("<space>G<C-d>draft<C-d>").await?;
+    let (mut session, file) = Session::new()?;
+    std::fs::write(file.path(), "alpha\nbeta\ngamma\n")?;
+    session.keys(":reload<ret>gg").await?;
 
-    // Ordinary window navigation also works while the source's debug menu is up.
+    session.keys("<space>GDdraft<C-d>").await?;
+    assert!(!session.editor().is_dap_console_focused());
+    assert!(session.editor().is_dap_console_visible());
+    assert!(session.editor().autoinfo.is_none());
+
+    // After switching to source with Ctrl-d, normal `hjkl` navigation works.
+    let editor = session.keys("jll").await?;
+    assert_eq!("alpha\n".len() + 2, cursor(editor));
+    let editor = session.keys("kh").await?;
+    assert_eq!(1, cursor(editor));
+
+    // `<space>G` still opens the debug menu on demand, and `Ctrl-w` works there.
+    let editor = session.keys("<space>G").await?;
+    assert!(editor.autoinfo.is_some());
     let editor = session.keys("<C-w>j").await?;
     assert!(editor.is_dap_console_focused());
     assert_eq!(Mode::Normal, editor.mode());
@@ -557,16 +581,50 @@ async fn focus_and_window_navigation_keep_both_panes_open() -> anyhow::Result<()
     let editor = session.keys("<C-d>").await?;
     assert!(!editor.is_dap_console_focused());
     assert_eq!(2, editor.tree.views().count());
-    // Leave the sticky menu: the visible console still has the same focus key.
-    let editor = session.keys("<esc><C-d>").await?;
+    assert!(editor.autoinfo.is_none());
+    // From ordinary normal mode, the visible console still has the same focus key.
+    let editor = session.keys("<C-d>").await?;
     assert!(editor.is_dap_console_focused());
     assert_eq!(Mode::Insert, editor.mode());
     assert!(console_text(editor).ends_with("(hx) draft"));
 
-    // Explicitly hide from the source, retaining the transcript.
-    let editor = session.keys("<C-d>:debug-console-hide<ret>").await?;
+    // Explicitly hide from the source with `<space>G D`, retaining the transcript
+    // and keeping the debug menu up.
+    let editor = session.keys("<C-d><space>GD").await?;
+    assert!(!editor.is_dap_console_visible());
     assert_eq!(1, editor.tree.views().count());
     assert!(editor.dap_console_doc().is_some());
+    assert!(editor.autoinfo.is_some());
+    session.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d_toggles_console_visibility_and_respects_pending_keys() -> anyhow::Result<()> {
+    let (mut session, _file) = Session::new()?;
+
+    // Open without entering `<space>G` first; typing `D` inserts it normally.
+    let editor = session.keys(":debug-console<ret>Dict").await?;
+    assert!(editor.is_dap_console_focused());
+    assert_eq!(format!("{NO_SESSION}(hx) Dict"), console_text(editor));
+
+    // `fD` in console normal mode uses `D` as the find target rather than hiding.
+    let editor = session.keys("<esc>ghfD").await?;
+    assert!(editor.is_dap_console_focused());
+    assert!(editor.is_dap_console_visible());
+
+    // Plain `D` in console normal mode hides the console and shows the debug menu.
+    let editor = session.keys("D").await?;
+    assert!(!editor.is_dap_console_visible());
+    assert_eq!(1, editor.tree.views().count());
+    assert!(editor.autoinfo.is_some());
+
+    // `D` again from the debug menu reopens the console with its transcript.
+    let editor = session.keys("D").await?;
+    assert!(editor.is_dap_console_focused());
+    assert_eq!(Mode::Insert, editor.mode());
+    assert!(editor.autoinfo.is_none());
+    assert_eq!(format!("{NO_SESSION}(hx) Dict"), console_text(editor));
+
     session.quit().await
 }
 

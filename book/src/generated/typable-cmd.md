@@ -65,7 +65,8 @@
 | `:debug-remote`, `:dbg-tcp` | Connect to a debug adapter by TCP address and start a debugging session from a given template with given parameters. |
 | `:debug-eval` | Evaluate expression in current debug context. |
 | `:debug-console`, `:dbg-console` | Open the debug console, focused and ready to type. |
-| `:debug-console-toggle` | Open the debug console, or close it when it has focus. |
+| `:debug-console-toggle` | Show or hide the debug console, keeping its transcript. |
+| `:debug-console-hide` | Hide the debug console, keeping its transcript. |
 | `:vsplit`, `:vs` | Open the file in a vertical split. |
 | `:vsplit-new`, `:vnew` | Open a scratch buffer in a vertical split. |
 | `:hsplit`, `:hs`, `:sp` | Open the file in a horizontal split. |

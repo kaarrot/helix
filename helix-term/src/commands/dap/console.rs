@@ -69,7 +69,7 @@ q / quit             disconnect; h / help show this help\n\
 Enter repeats the previous console command. Up / Down recall history; Tab completes.\n\
 Ctrl-d switches source / console and resumes input. Esc browses the transcript;\n\
 Esc again returns to source. gF previews file:line beside the console.\n\
-:debug-console-hide hides the console and keeps its transcript.";
+D (in normal mode or <space>G D) or :debug-console-hide hides the console and keeps its transcript.";
 
 /// Reads a console line. The pdb commands are only commands when they stand
 /// alone or take the argument they expect: `n` steps, but `n = 3` assigns and

@@ -317,7 +317,10 @@
 | `dap_next` | Step to next | normal: `` <space>Gn ``, select: `` <space>Gn `` |
 | `dap_goto_line` | Jump execution to current line | normal: `` <space>Gj ``, select: `` <space>Gj `` |
 | `dap_evaluate` | Evaluate expression | normal: `` <space>Gp ``, select: `` <space>Gp `` |
-| `dap_console_toggle` | Open or close the debug console | normal: `` <space>G<C-d> ``, select: `` <space>G<C-d> `` |
+| `dap_console_toggle` | Open or close the debug console | normal: `` <space>GD ``, select: `` <space>GD `` |
+| `dap_console_focus` | Switch focus between source and debug console | normal: `` <space>G<C-d> ``, select: `` <space>G<C-d> `` |
+| `dap_console_hide` | Hide the debug console, keeping its transcript |  |
+| `dap_console_help` | Show debug console help | normal: `` <space>G? ``, select: `` <space>G? `` |
 | `dap_variables` | List and set variables | normal: `` <space>Gv ``, select: `` <space>Gv `` |
 | `dap_terminate` | End debug session | normal: `` <space>Gt ``, select: `` <space>Gt `` |
 | `dap_edit_condition` | Edit breakpoint condition on current line | normal: `` <space>G<C-c> ``, select: `` <space>G<C-c> `` |

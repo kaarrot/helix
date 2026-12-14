@@ -332,15 +332,198 @@ impl CommentInput {
     }
 
     fn cursor_position(&self) -> Option<helix_core::Position> {
-        use helix_core::unicode::width::UnicodeWidthStr;
         if self.area.width == 0 || self.area.height == 0 {
             return None;
         }
-        let prefix: String = self.lines.get(self.row)?.chars().take(self.col).collect();
+        let body_width = self.area.width.saturating_sub(1) as usize;
+        let (vis_row, display_col) = self.cursor_visual_pos(body_width);
+        let screen_row = vis_row.saturating_sub(self.visual_scroll(vis_row));
         Some(helix_core::Position::new(
-            (self.area.y as usize + 1 + self.row).min(self.area.bottom() as usize - 1),
-            (self.area.x as usize + 1 + prefix.width()).min(self.area.right() as usize - 1),
+            (self.area.y as usize + 1 + screen_row).min(self.area.bottom() as usize - 1),
+            (self.area.x as usize + 1 + display_col).min(self.area.right() as usize - 1),
         ))
+    }
+
+    fn body_width(&self, editor: &Editor) -> usize {
+        if self.area.width > 0 {
+            self.area.width.saturating_sub(1) as usize
+        } else {
+            let (view, doc) = current_ref!(editor);
+            view.inner_area(doc).width.saturating_sub(1) as usize
+        }
+    }
+
+    fn sync_composing_rows_count(editor: &mut Editor, visual_rows: usize) {
+        if let Some(composing) = editor.diff.reviews.composing.as_mut() {
+            composing.rows = visual_rows + 1;
+        }
+    }
+
+    fn sync_composing_rows(&self, editor: &mut Editor) {
+        if editor.diff.reviews.composing.is_some() {
+            let rows = self.wrapped_rows(self.body_width(editor)).len();
+            Self::sync_composing_rows_count(editor, rows);
+        }
+    }
+
+    fn paste(&mut self, data: &str) {
+        for (i, line) in data.split('\n').enumerate() {
+            if i > 0 {
+                self.newline();
+            }
+            for c in line.chars().filter(|c| *c != '\r') {
+                self.insert(c);
+            }
+        }
+    }
+
+    fn visual_scroll(&self, vis_row: usize) -> usize {
+        let visible_rows = self.area.height.saturating_sub(1) as usize;
+        if visible_rows == 0 {
+            return 0;
+        }
+        vis_row.saturating_sub(visible_rows - 1)
+    }
+
+    fn wrapped_row_count(text: &str, body_width: usize) -> usize {
+        text.split('\n')
+            .enumerate()
+            .map(|(i, line)| Self::wrap_line(i, line, body_width).len())
+            .sum()
+    }
+
+    fn wrap_line(line_idx: usize, line: &str, max_width: usize) -> Vec<WrappedSegment> {
+        use helix_core::unicode::width::UnicodeWidthChar;
+
+        let max_width = max_width.max(1);
+        if line.is_empty() {
+            return vec![WrappedSegment {
+                line: line_idx,
+                char_start: 0,
+                char_end: 0,
+                byte_start: 0,
+                byte_end: 0,
+            }];
+        }
+
+        let mut chars = Vec::new();
+        let mut bytes = Vec::new();
+        for (byte_idx, ch) in line.char_indices() {
+            chars.push(ch);
+            bytes.push(byte_idx);
+        }
+        bytes.push(line.len());
+
+        let mut segments = Vec::new();
+        let mut start = 0usize;
+        let mut cur_width = 0usize;
+        let mut last_break: Option<usize> = None;
+        let mut i = 0usize;
+
+        while i < chars.len() {
+            let w = UnicodeWidthChar::width(chars[i]).unwrap_or(0);
+            if w > 0 && cur_width + w > max_width && i > start {
+                let end = match last_break {
+                    Some(b) if b > start => b,
+                    _ => i,
+                };
+                segments.push(WrappedSegment {
+                    line: line_idx,
+                    char_start: start,
+                    char_end: end,
+                    byte_start: bytes[start],
+                    byte_end: bytes[end],
+                });
+                start = end;
+                cur_width = 0;
+                last_break = None;
+                i = start;
+                continue;
+            }
+            cur_width += w;
+            if chars[i].is_whitespace() {
+                last_break = Some(i + 1);
+            }
+            i += 1;
+        }
+
+        segments.push(WrappedSegment {
+            line: line_idx,
+            char_start: start,
+            char_end: chars.len(),
+            byte_start: bytes[start],
+            byte_end: bytes[chars.len()],
+        });
+        segments
+    }
+
+    fn wrapped_rows(&self, body_width: usize) -> Vec<WrappedSegment> {
+        let mut segments = Vec::new();
+        for (line_idx, line) in self.lines.iter().enumerate() {
+            segments.extend(Self::wrap_line(line_idx, line, body_width));
+        }
+        segments
+    }
+
+    fn cursor_visual_pos(&self, body_width: usize) -> (usize, usize) {
+        use helix_core::unicode::width::UnicodeWidthStr;
+
+        let segments = self.wrapped_rows(body_width);
+        for (vis_row, seg) in segments.iter().enumerate() {
+            if seg.line != self.row {
+                continue;
+            }
+            let is_last_in_line = segments
+                .get(vis_row + 1)
+                .is_none_or(|next| next.line != self.row);
+            if self.col < seg.char_end || (is_last_in_line && self.col <= seg.char_end) {
+                let prefix: String = self.lines[self.row]
+                    .chars()
+                    .skip(seg.char_start)
+                    .take(self.col.saturating_sub(seg.char_start))
+                    .collect();
+                return (vis_row, prefix.width());
+            }
+        }
+        (0, 0)
+    }
+
+    fn move_vertical(&mut self, delta: isize, body_width: usize) {
+        use helix_core::unicode::width::UnicodeWidthChar;
+
+        let segments = self.wrapped_rows(body_width);
+        let (vis_row, target_width) = self.cursor_visual_pos(body_width);
+        let Some(next_vis_row) = vis_row.checked_add_signed(delta) else {
+            return;
+        };
+        let Some(seg) = segments.get(next_vis_row) else {
+            return;
+        };
+        let is_last_in_line = segments
+            .get(next_vis_row + 1)
+            .is_none_or(|next| next.line != seg.line);
+        let max_col = if is_last_in_line {
+            seg.char_end
+        } else {
+            seg.char_end.saturating_sub(1).max(seg.char_start)
+        };
+
+        let mut cur_width = 0usize;
+        let mut col = seg.char_start;
+        for ch in self.lines[seg.line]
+            .chars()
+            .skip(seg.char_start)
+            .take(max_col - seg.char_start)
+        {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_width + w > target_width {
+                break;
+            }
+            cur_width += w;
+            col += 1;
+        }
+        self.row = seg.line;
+        self.col = col;
     }
 
     fn insert(&mut self, c: char) {
@@ -416,9 +599,59 @@ impl CommentInput {
         self.col = start;
     }
 
-    fn clamp_col(&mut self) {
-        self.col = self.col.min(self.lines[self.row].chars().count());
+    fn delete(&mut self) {
+        let len = self.lines[self.row].chars().count();
+        if self.col < len {
+            let line = &mut self.lines[self.row];
+            let at = line
+                .char_indices()
+                .nth(self.col)
+                .map(|(index, _)| index);
+            if let Some(at) = at {
+                line.remove(at);
+            }
+        } else if self.row + 1 < self.lines.len() {
+            let next = self.lines.remove(self.row + 1);
+            self.lines[self.row].push_str(&next);
+        }
     }
+
+    /// Deletes forward over any whitespace, then over one run of either word
+    /// characters or punctuation, mirroring `delete_word_backward`. At the
+    /// end of a line it joins the next line onto the current one, like `delete`.
+    fn delete_word_forward(&mut self) {
+        let line = &mut self.lines[self.row];
+        let chars: Vec<char> = line.chars().collect();
+        if self.col >= chars.len() {
+            self.delete();
+            return;
+        }
+        let mut end = self.col;
+        while end < chars.len() && chars[end].is_whitespace() {
+            end += 1;
+        }
+        if end < chars.len() {
+            let is_word = |c: char| helix_core::chars::char_is_word(c);
+            let word = is_word(chars[end]);
+            while end < chars.len()
+                && !chars[end].is_whitespace()
+                && is_word(chars[end]) == word
+            {
+                end += 1;
+            }
+        }
+        let byte = |col: usize| line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
+        let range = byte(self.col)..byte(end);
+        line.replace_range(range, "");
+    }
+}
+
+struct WrappedSegment {
+    line: usize,
+    char_start: usize,
+    char_end: usize,
+    byte_start: usize,
+    byte_end: usize,
 }
 
 impl crate::compositor::Component for CommentInput {
@@ -478,12 +711,17 @@ impl crate::compositor::Component for CommentInput {
             body_width,
         );
         surface.set_stringn(area.x + 1, area.y, &header, body_width, hint);
-        for (row, line) in self.lines.iter().enumerate() {
+        let segments = self.wrapped_rows(body_width);
+        Self::sync_composing_rows_count(cx.editor, segments.len());
+        let (vis_row, _) = self.cursor_visual_pos(body_width);
+        let scroll = self.visual_scroll(vis_row);
+        for (row, seg) in segments.iter().skip(scroll).enumerate() {
             let y = area.y + 1 + row as u16;
             if y >= area.y + area.height {
                 break;
             }
-            surface.set_stringn(area.x + 1, y, line, body_width, text);
+            let slice = &self.lines[seg.line][seg.byte_start..seg.byte_end];
+            surface.set_stringn(area.x + 1, y, slice, body_width, text);
         }
     }
 
@@ -499,14 +737,8 @@ impl crate::compositor::Component for CommentInput {
         // happens": the event falls through to the editor and the text lands in
         // the document being reviewed instead of in the box.
         if let crate::compositor::Event::Paste(data) = event {
-            for (i, line) in data.split('\n').enumerate() {
-                if i > 0 {
-                    self.newline();
-                }
-                for c in line.chars().filter(|c| *c != '\r') {
-                    self.insert(c);
-                }
-            }
+            self.paste(data);
+            self.sync_composing_rows(cx.editor);
             return EventResult::Consumed(None);
         }
 
@@ -555,6 +787,10 @@ impl crate::compositor::Component for CommentInput {
             }
             (KeyCode::Char('w'), KeyModifiers::CONTROL) => self.delete_word_backward(),
             (KeyCode::Backspace, _) => self.backspace(),
+            (KeyCode::Delete, m) if m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.delete_word_forward()
+            }
+            (KeyCode::Delete, _) => self.delete(),
             (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => self.insert(c),
             // Bare arrows move the caret in the box. Ctrl-arrows belong to the
             // thread (previous/next entry, scroll) and must not be swallowed
@@ -566,12 +802,12 @@ impl crate::compositor::Component for CommentInput {
                 self.col = (self.col + 1).min(self.lines[self.row].chars().count())
             }
             (KeyCode::Up, m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                self.row = self.row.saturating_sub(1);
-                self.clamp_col();
+                let body_width = self.body_width(cx.editor);
+                self.move_vertical(-1, body_width);
             }
             (KeyCode::Down, m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                self.row = (self.row + 1).min(self.lines.len() - 1);
-                self.clamp_col();
+                let body_width = self.body_width(cx.editor);
+                self.move_vertical(1, body_width);
             }
             (KeyCode::Home, _) => self.col = 0,
             (KeyCode::End, _) => self.col = self.lines[self.row].chars().count(),
@@ -585,9 +821,7 @@ impl crate::compositor::Component for CommentInput {
 
         // The box grows as it is written, so the space held for it has to grow
         // too, or the code below would sit under the last line typed.
-        if let Some(composing) = cx.editor.diff.reviews.composing.as_mut() {
-            composing.rows = self.lines.len() + 1;
-        }
+        self.sync_composing_rows(cx.editor);
 
         EventResult::Consumed(None)
     }
@@ -619,7 +853,9 @@ impl CommentInput {
     ) -> helix_view::graphics::Rect {
         let (view, doc) = current_ref!(editor);
         let viewport = view.inner_area(doc).intersection(viewport);
-        let height = (self.lines.len() as u16 + 1).min(viewport.height);
+        let body_width = viewport.width.saturating_sub(1) as usize;
+        let visual_rows = self.wrapped_rows(body_width).len();
+        let height = visual_rows.saturating_add(1).min(viewport.height as usize) as u16;
         let cursor_row = editor
             .cursor()
             .0
@@ -674,10 +910,11 @@ fn prompt_at_cursor(
     // A resumed draft may already be several lines, so reserve that up front
     // rather than after the first keystroke.
     let (file, rev, line) = anchor;
+    let body_width = view.inner_area(doc).width.saturating_sub(1) as usize;
     let body_lines = if initial.is_empty() {
         1
     } else {
-        initial.split('\n').count()
+        CommentInput::wrapped_row_count(initial, body_width)
     };
     cx.editor.diff.reviews.composing = Some(helix_view::review::Composing {
         file,
@@ -3096,6 +3333,116 @@ mod test {
         input.col = 3;
         input.delete_word_backward();
         assert_eq!((input.text().as_str(), input.col), (" cödé", 0));
+    }
+
+    #[test]
+    fn delete_and_delete_word_forward_remove_ahead_of_caret() {
+        let mut input = super::CommentInput::new(String::new(), None, "ünï\nnext", |_, _, _| {});
+        input.row = 0;
+        input.col = 1;
+        input.delete();
+        assert_eq!((input.text().as_str(), input.row, input.col), ("üï\nnext", 0, 1));
+
+        // At the end of a line, Delete joins the next line onto the current one.
+        input.col = 2;
+        input.delete();
+        assert_eq!((input.text().as_str(), input.row, input.col), ("üïnext", 0, 2));
+
+        // At the end of the last line, Delete is a no-op.
+        input.col = 6;
+        input.delete();
+        assert_eq!((input.text().as_str(), input.col), ("üïnext", 6));
+
+        // Ctrl-Delete removes leading whitespace + one word or punctuation run.
+        let mut input =
+            super::CommentInput::new(String::new(), None, "  foo.bar  baz", |_, _, _| {});
+        input.col = 0;
+        input.delete_word_forward();
+        assert_eq!((input.text().as_str(), input.col), (".bar  baz", 0));
+        input.delete_word_forward();
+        assert_eq!((input.text().as_str(), input.col), ("bar  baz", 0));
+        input.delete_word_forward();
+        assert_eq!((input.text().as_str(), input.col), ("  baz", 0));
+        input.delete_word_forward();
+        assert_eq!((input.text().as_str(), input.col), ("", 0));
+
+        // At the end of a line, Ctrl-Delete joins with the next line.
+        let mut input = super::CommentInput::new(String::new(), None, "one\ntwo", |_, _, _| {});
+        input.row = 0;
+        input.col = 3;
+        input.delete_word_forward();
+        assert_eq!((input.text().as_str(), input.row, input.col), ("onetwo", 0, 3));
+    }
+
+    #[test]
+    fn comment_input_wraps_long_lines_and_navigates_visual_rows() {
+        use helix_core::Position;
+        use helix_view::graphics::Rect;
+
+        let mut input = super::CommentInput::new(
+            "comment".into(),
+            None,
+            "hello world again\nsecond",
+            |_, _, _| {},
+        );
+        // body_width = 10 (area width 11 minus 1 for marker)
+        let rows: Vec<String> = input
+            .wrapped_rows(10)
+            .into_iter()
+            .map(|seg| input.lines[seg.line][seg.byte_start..seg.byte_end].to_string())
+            .collect();
+        assert_eq!(rows, vec!["hello ", "world ", "again", "second"]);
+        assert_eq!(
+            super::CommentInput::wrapped_row_count(&input.text(), 10),
+            rows.len()
+        );
+
+        // Cursor at end of "second" (visual row 3, col 6).
+        input.area = Rect::new(0, 0, 11, 5);
+        assert_eq!(input.cursor_position(), Some(Position::new(4, 7)));
+
+        // Move up into "again" (visual row 2), then "world " (visual row 1), then "hello ".
+        input.move_vertical(-1, 10);
+        assert_eq!((input.row, input.col), (0, 17)); // end of "again" (len 5 <= target 6)
+        assert_eq!(input.cursor_position(), Some(Position::new(3, 6)));
+
+        input.move_vertical(-1, 10);
+        assert_eq!((input.row, input.col), (0, 11)); // "world " at offset 5
+        assert_eq!(input.cursor_position(), Some(Position::new(2, 6)));
+
+        input.move_vertical(-1, 10);
+        assert_eq!((input.row, input.col), (0, 5)); // "hello " at offset 5
+        assert_eq!(input.cursor_position(), Some(Position::new(1, 6)));
+
+        // Single word longer than body_width hard-wraps without dropping chars.
+        let long = super::CommentInput::new(String::new(), None, "abcdefghijk", |_, _, _| {});
+        let hard_rows: Vec<String> = long
+            .wrapped_rows(5)
+            .into_iter()
+            .map(|seg| long.lines[seg.line][seg.byte_start..seg.byte_end].to_string())
+            .collect();
+        assert_eq!(hard_rows, vec!["abcde", "fghij", "k"]);
+
+        // Combining mark stays attached to a wide base char even at width 1.
+        let combining = super::CommentInput::new(String::new(), None, "界\u{301}a", |_, _, _| {});
+        let combining_rows: Vec<String> = combining
+            .wrapped_rows(1)
+            .into_iter()
+            .map(|seg| combining.lines[seg.line][seg.byte_start..seg.byte_end].to_string())
+            .collect();
+        assert_eq!(combining_rows, vec!["界\u{301}", "a"]);
+
+        // Pasting long text wraps across visual rows and tracks cursor at the end.
+        let mut pasted = super::CommentInput::new(String::new(), None, "", |_, _, _| {});
+        pasted.area = Rect::new(0, 0, 11, 5);
+        pasted.paste("alpha beta gamma");
+        let pasted_rows: Vec<String> = pasted
+            .wrapped_rows(10)
+            .into_iter()
+            .map(|seg| pasted.lines[seg.line][seg.byte_start..seg.byte_end].to_string())
+            .collect();
+        assert_eq!(pasted_rows, vec!["alpha ", "beta gamma"]);
+        assert_eq!(pasted.cursor_position(), Some(Position::new(2, 10)));
     }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";

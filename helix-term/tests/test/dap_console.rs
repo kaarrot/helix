@@ -905,3 +905,28 @@ async fn completion_survives_output_arriving_before_the_response() -> anyhow::Re
     assert!(console_text(session.editor()).ends_with("stdout during completion\n(hx) obj.member"));
     session.quit().await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_lldb_completion_replaces_prefix_without_duplicating_it() -> anyhow::Result<()> {
+    let (mut session, _file) = Session::new()?;
+    let gates = tempfile::tempdir()?;
+    session.attach_adapter(gates.path())?;
+    session
+        .editor()
+        .debug_adapters
+        .get_active_client_mut()
+        .unwrap()
+        .config
+        .as_mut()
+        .unwrap()
+        .command = "/usr/bin/lldb-vscode".into();
+    std::fs::write(gates.path().join("release-completion"), "")?;
+    session.keys(":debug-console<ret>p posi<tab>").await?;
+    session.finish_requests().await?;
+    assert!(
+        console_text(session.editor()).ends_with("(hx) p position"),
+        "unexpected console text: {:?}",
+        console_text(session.editor())
+    );
+    session.quit().await
+}

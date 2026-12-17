@@ -559,3 +559,133 @@ async fn statusline_completion_does_not_open_on_diagnostic_click_in_normal_mode(
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statusline_completion_up_down_arrows_move_lines_and_dismiss() -> anyhow::Result<()> {
+    let file = temp_file_with_contents(completion_source_text())?;
+    let mut app = AppBuilder::new()
+        .with_config(statusline_completion_config())
+        .with_file(file.path(), None)
+        .build()?;
+
+    run_event_loop_until_idle(&mut app).await;
+    dispatch_key_sequence(&mut app, &format!("i{COMPLETION_PREFIX}<C-x>")).await?;
+    assert_eq!(1, count_screen_occurrences(&app, COMPLETION_LABELS[0]));
+
+    dispatch_key_sequence(&mut app, "<down>").await?;
+    for label in COMPLETION_LABELS {
+        assert_eq!(0, count_screen_occurrences(&app, label));
+    }
+    {
+        let (view, doc) = helix_view::current_ref!(app.editor);
+        let text = doc.text();
+        let cursor = doc.selection(view.id).primary().cursor(text.slice(..));
+        assert_eq!(format!("{COMPLETION_PREFIX}\n"), text.line(0).to_string());
+        assert_eq!(1, text.char_to_line(cursor));
+    }
+
+    dispatch_key_sequence(&mut app, &format!("{COMPLETION_PREFIX}<C-x>")).await?;
+    assert_eq!(1, count_screen_occurrences(&app, COMPLETION_LABELS[0]));
+
+    dispatch_key_sequence(&mut app, "<up>").await?;
+    for label in COMPLETION_LABELS {
+        assert_eq!(0, count_screen_occurrences(&app, label));
+    }
+    {
+        let (view, doc) = helix_view::current_ref!(app.editor);
+        let text = doc.text();
+        let cursor = doc.selection(view.id).primary().cursor(text.slice(..));
+        assert_eq!(format!("{COMPLETION_PREFIX}\n"), text.line(1).to_string());
+        assert_eq!(0, text.char_to_line(cursor));
+    }
+
+    test_key_sequence(&mut app, Some("<esc>:q!<ret>"), None, true).await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statusline_completion_down_arrow_accepts_selected_item_and_moves_line() -> anyhow::Result<()>
+{
+    let file = temp_file_with_contents(completion_source_text())?;
+    let mut app = AppBuilder::new()
+        .with_config(statusline_completion_config())
+        .with_file(file.path(), None)
+        .build()?;
+
+    run_event_loop_until_idle(&mut app).await;
+    dispatch_key_sequence(&mut app, &format!("i{COMPLETION_PREFIX}<C-x>")).await?;
+    assert_eq!(1, count_screen_occurrences(&app, COMPLETION_LABELS[0]));
+
+    dispatch_key_sequence(&mut app, "<tab><down>").await?;
+
+    let accepted = {
+        let (view, doc) = helix_view::current_ref!(app.editor);
+        let text = doc.text();
+        let cursor = doc.selection(view.id).primary().cursor(text.slice(..));
+        assert_eq!(1, text.char_to_line(cursor));
+        text.line(0).to_string()
+    };
+    let accepted = accepted.trim_end_matches('\n');
+    assert!(
+        COMPLETION_LABELS.contains(&accepted),
+        "expected an accepted completion label on line 0, got {accepted:?}"
+    );
+    // Accepted label appears once in the buffer; unselected labels are gone from the screen.
+    assert_eq!(1, count_screen_occurrences(&app, accepted));
+    for label in COMPLETION_LABELS {
+        if label != accepted {
+            assert_eq!(0, count_screen_occurrences(&app, label));
+        }
+    }
+
+    test_key_sequence(&mut app, Some("<esc>:q!<ret>"), None, true).await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn popup_completion_still_navigates_with_up_down_arrows() -> anyhow::Result<()> {
+    let file = temp_file_with_contents(completion_source_text())?;
+    let mut app = AppBuilder::new().with_file(file.path(), None).build()?;
+
+    run_event_loop_until_idle(&mut app).await;
+    dispatch_key_sequence(&mut app, &format!("i{COMPLETION_PREFIX}<C-x>")).await?;
+
+    let popup_order: Vec<&str> = screen_lines(&app)
+        .iter()
+        .filter_map(|line| {
+            COMPLETION_LABELS
+                .iter()
+                .copied()
+                .find(|label| line.contains(label))
+        })
+        .collect();
+    assert_eq!(
+        COMPLETION_LABELS.len(),
+        popup_order.len(),
+        "expected all popup completion labels to render: {popup_order:?}"
+    );
+
+    dispatch_key_sequence(&mut app, "<down><down>").await?;
+    {
+        let (_, doc) = helix_view::current_ref!(app.editor);
+        assert_eq!(
+            format!("{}\n", popup_order[1]),
+            doc.text().line(0).to_string()
+        );
+    }
+
+    dispatch_key_sequence(&mut app, "<up><ret>").await?;
+    {
+        let (view, doc) = helix_view::current_ref!(app.editor);
+        let text = doc.text();
+        let cursor = doc.selection(view.id).primary().cursor(text.slice(..));
+        assert_eq!(format!("{}\n", popup_order[0]), text.line(0).to_string());
+        assert_eq!(0, text.char_to_line(cursor));
+    }
+
+    test_key_sequence(&mut app, Some("<esc>:q!<ret>"), None, true).await?;
+
+    Ok(())
+}

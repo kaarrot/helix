@@ -5,12 +5,13 @@ use crate::{
     handlers::completion::{
         trigger_auto_completion, CompletionItem, CompletionResponse, ResolveHandler,
     },
+    key,
 };
 use helix_core::snippets::{ActiveSnippet, RenderedSnippet, Snippet};
 use helix_core::{self as core, chars, fuzzy::MATCHER, Change, Transaction};
 use helix_lsp::{lsp, util, OffsetEncoding};
 use helix_view::{
-    editor::CompleteAction,
+    editor::{CompleteAction, CompletionDisplay},
     handlers::lsp::SignatureHelpInvoked,
     theme::{Color, Modifier, Style},
     ViewId,
@@ -508,6 +509,11 @@ impl Completion {
 
 impl Component for Completion {
     fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
+        if matches!(event, Event::Key(key!(Up) | key!(Down)))
+            && matches!(doc!(cx.editor).completion_display(), CompletionDisplay::Statusline)
+        {
+            return EventResult::Ignored(None);
+        }
         self.popup.handle_event(event, cx)
     }
 

@@ -209,6 +209,11 @@ the click landed. They stay in the language server's order until you type, so
 corrections for swapped letters are not filtered out by the misspelled word.
 Accepting one replaces the whole word, and adds no space after it.
 
+**Keyboard navigation** — when `completion-display = "statusline"`, `Up` and
+`Down` pass through to move between lines (dismissing unselected suggestions)
+instead of cycling the horizontal strip. Use `Tab`/`Shift-Tab` or
+`Ctrl-n`/`Ctrl-p` to cycle suggestions.
+
 > **Note:** the `completion-suggestions` element only renders when
 > `completion-display` is `statusline` or `both`. Adding the element to the
 > layout has no visible effect when `completion-display = "popup"`.

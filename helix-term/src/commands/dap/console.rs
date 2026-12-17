@@ -20,7 +20,8 @@ use helix_view::{document::Mode, Editor};
 
 use anyhow::{anyhow, bail};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// What a line typed into the console asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -352,25 +353,35 @@ impl CompletionRequest {
         let text = doc.text().slice(..);
         let start = input_start(text);
         let input = text.slice(start..);
-        let cursor = start + self.cursor;
         let typed_units = self.column - 1;
+        let legacy_lldb_input = editor
+            .debug_adapters
+            .get_active_client()
+            .and_then(|debugger| debugger.config.as_ref())
+            .filter(|config| {
+                Path::new(&config.command)
+                    .file_name()
+                    .is_some_and(|name| name == "lldb-vscode")
+            })
+            .map(|_| input.slice(..self.cursor).to_string());
         let char_at =
             |units: usize| start + input.utf16_cu_to_char(units.min(input.len_utf16_cu()));
 
         let mut items: Vec<_> = targets
             .into_iter()
             .map(|target| {
-                // `start` counts from 0 whatever the client asked columns to start at:
-                // that is how VS Code reads it, and so how debugpy sends it. Without a
-                // start, `length` counts back from the cursor over what is replaced.
-                let length = target.length.unwrap_or(0);
-                let (from, to) = match target.start {
-                    Some(target_start) => (char_at(target_start), char_at(target_start + length)),
-                    None => (char_at(typed_units.saturating_sub(length)), cursor),
-                };
                 let insert = target.text.unwrap_or_else(|| target.label.clone());
-                let transaction =
-                    Transaction::change(doc.text(), [(from, to, Some(insert.into()))].into_iter());
+                let range = completion_range(
+                    typed_units,
+                    target.start,
+                    target.length,
+                    legacy_lldb_input.as_deref(),
+                    &insert,
+                );
+                let transaction = Transaction::change(
+                    doc.text(),
+                    [(char_at(range.start), char_at(range.end), Some(insert.into()))].into_iter(),
+                );
                 core::CompletionItem {
                     transaction,
                     label: target.label.into(),
@@ -384,6 +395,39 @@ impl CompletionRequest {
         // alphabetically, which puts `__class__` and friends first.
         items.sort_by_key(|item| (item.label.starts_with("__"), item.label.starts_with('_')));
         items
+    }
+}
+
+/// Return the replacement range in UTF-16 code units, relative to the input.
+fn completion_range(
+    cursor: usize,
+    start: Option<usize>,
+    length: Option<usize>,
+    legacy_lldb_input: Option<&str>,
+    insert: &str,
+) -> Range<usize> {
+    // `start` counts from 0 irrespective of the requested column base. Without
+    // a start, `length` counts back from the cursor over what is replaced.
+    match (start, length) {
+        (Some(start), length) => start..start.saturating_add(length.unwrap_or(0)),
+        (None, Some(length)) => cursor.saturating_sub(length)..cursor,
+        (None, None) => {
+            // lldb-vscode 17 may send a whole identifier without a range.
+            // Replace the typed prefix only if the returned text repeats it.
+            let prefix = legacy_lldb_input
+                .and_then(|input| {
+                    input
+                        .rsplit(|ch: char| ch != '_' && !ch.is_alphanumeric())
+                        .next()
+                })
+                .unwrap_or_default();
+            let overlap = if insert.starts_with(prefix) {
+                prefix.encode_utf16().count()
+            } else {
+                0
+            };
+            cursor.saturating_sub(overlap)..cursor
+        }
     }
 }
 
@@ -886,6 +930,38 @@ async fn pretty(context: &EvaluationContext, expression: &str) -> anyhow::Result
 mod tests {
     use super::ConsoleCommand::*;
     use super::*;
+
+    #[test]
+    fn legacy_lldb_completion_replaces_a_matching_prefix() {
+        let mut input = String::from("p posi");
+        let range = completion_range(6, None, None, Some(&input), "position");
+        input.replace_range(range, "position");
+        assert_eq!(input, "p position");
+        assert_eq!(
+            completion_range(14, None, None, Some("p detail->posi"), "position"),
+            10..14
+        );
+        assert_eq!(
+            completion_range(6, None, None, Some("p 𝐩os"), "𝐩osition"),
+            2..6
+        );
+    }
+
+    #[test]
+    fn completion_preserves_adapter_ranges_and_suffixes() {
+        assert_eq!(completion_range(6, Some(2), Some(4), None, "position"), 2..6);
+        assert_eq!(completion_range(6, None, Some(4), None, "position"), 2..6);
+        assert_eq!(
+            completion_range(6, Some(6), None, Some("p posi"), "position"),
+            6..6
+        );
+        assert_eq!(
+            completion_range(6, None, Some(0), Some("p posi"), "position"),
+            6..6
+        );
+        assert_eq!(completion_range(6, None, None, Some("p posi"), "tion"), 6..6);
+        assert_eq!(completion_range(6, None, None, None, "position"), 6..6);
+    }
 
     #[test]
     fn pdb_commands_stand_alone() {

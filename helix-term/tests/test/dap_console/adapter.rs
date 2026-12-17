@@ -102,7 +102,11 @@ fn serve() -> anyhow::Result<()> {
             "completions" => {
                 std::fs::write(gates.join("completion-started"), "")?;
                 wait_for_release(&gates.join("release-completion"));
-                json!({ "targets": [{ "label": "member", "start": 4, "length": 0 }] })
+                if request["arguments"]["text"].as_str() == Some("p posi") {
+                    json!({ "targets": [{ "label": "position", "text": "position" }] })
+                } else {
+                    json!({ "targets": [{ "label": "member", "start": 4, "length": 0 }] })
+                }
             }
             "scopes" => {
                 std::fs::write(gates.join("inspection-started"), "")?;

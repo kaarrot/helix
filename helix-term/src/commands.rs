@@ -2430,7 +2430,12 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
                     off = 0;
                 } else {
                     (head, off) = helix_core::char_idx_at_visual_block_offset(
-                        doc_text, 0, target_row, 0, &text_fmt, &annotations,
+                        doc_text,
+                        0,
+                        target_row,
+                        0,
+                        &text_fmt,
+                        &annotations,
                     );
                 }
             } else {
@@ -2452,7 +2457,12 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
             let target_row = view_offset.vertical_offset + height - scrolloff - 1;
             head = if view_offset.anchor == 0 {
                 helix_core::char_idx_at_visual_block_offset(
-                    doc_text, 0, target_row, 0, &text_fmt, &annotations,
+                    doc_text,
+                    0,
+                    target_row,
+                    0,
+                    &text_fmt,
+                    &annotations,
                 )
                 .0
             } else {
@@ -7131,6 +7141,9 @@ fn surround_add_live(cx: &mut Context) {
     };
 
     enter_insert_mode(cx);
+    if cx.editor.mode != Mode::Insert {
+        return;
+    }
     let (view, doc) = current!(cx.editor);
     doc.set_selection(view.id, state.boundary_selection());
     cx.editor.autoinfo = Some(Info::new("Surround live", &SURROUND_LIVE_HELP_TEXT));
@@ -7203,84 +7216,54 @@ fn register_live_surround_key(cx: &mut Context, mut state: LiveSurroundState) {
 }
 
 fn surround_add(cx: &mut Context) {
-    cx.editor.autoinfo = None;
-    ui::prompt(
-        cx,
-        "surround (\\n = newline): ".into(),
-        None,
-        ui::completers::none,
-        |cx, input, event| {
-            if event != PromptEvent::Validate || input.is_empty() {
-                return;
+    cx.on_next_key(move |cx, event| {
+        cx.editor.autoinfo = None;
+        let (view, doc) = current!(cx.editor);
+        // surround_len is the number of new characters being added.
+        let (open, close, surround_len) = match event.char() {
+            Some(ch) => {
+                let (o, c) = match_brackets::get_pair(ch);
+                let mut open = Tendril::new();
+                open.push(o);
+                let mut close = Tendril::new();
+                close.push(c);
+                (open, close, 2)
             }
-            let scrolloff = cx.editor.config().scrolloff;
-            let (view, doc) = current!(cx.editor);
-            let (open, close) = surround_delimiters(input, doc.line_ending);
-            let surround_len = open.chars().count() + close.chars().count();
+            None if event.code == KeyCode::Enter => (
+                doc.line_ending.as_str().into(),
+                doc.line_ending.as_str().into(),
+                2 * doc.line_ending.len_chars(),
+            ),
+            None => return,
+        };
 
-            let selection = doc.selection(view.id);
-            let mut changes = Vec::with_capacity(selection.len() * 2);
-            let mut ranges = SmallVec::with_capacity(selection.len());
-            let mut offs = 0;
+        let selection = doc.selection(view.id);
+        let mut changes = Vec::with_capacity(selection.len() * 2);
+        let mut ranges = SmallVec::with_capacity(selection.len());
+        let mut offs = 0;
 
-            for range in selection.iter() {
-                changes.push((range.from(), range.from(), Some(open.clone())));
-                changes.push((range.to(), range.to(), Some(close.clone())));
+        for range in selection.iter() {
+            changes.push((range.from(), range.from(), Some(open.clone())));
+            changes.push((range.to(), range.to(), Some(close.clone())));
 
-                ranges.push(
-                    Range::new(offs + range.from(), offs + range.to() + surround_len)
-                        .with_direction(range.direction()),
-                );
-
-                offs += surround_len;
-            }
-
-            let transaction = Transaction::change(doc.text(), changes.into_iter())
-                .with_selection(Selection::new(ranges, selection.primary_index()));
-            doc.apply(&transaction, view.id);
-            doc.append_changes_to_history(view);
-            if cx.editor.mode == Mode::Select {
-                doc.save_previous_selection(view.id);
-                cx.editor.mode = Mode::Normal;
-            }
-            view.ensure_cursor_in_view(doc, scrolloff);
-            let view_id = view.id;
-            cx.editor.sync_scroll_to_linked_views(view_id);
-        },
-    );
-}
-
-fn surround_delimiters(input: &str, line_ending: LineEnding) -> (Tendril, Tendril) {
-    let mut delimiter = String::new();
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match (ch, chars.peek()) {
-            ('\\', Some('n')) => {
-                chars.next();
-                delimiter.push_str(line_ending.as_str());
-            }
-            ('\\', Some('\\')) => {
-                chars.next();
-                delimiter.push('\\');
-            }
-            _ => delimiter.push(ch),
-        }
-    }
-
-    // Preserve bracket pairing for a single character or repetitions of it.
-    // Other strings are literal delimiters, used unchanged on both sides.
-    let mut chars = delimiter.chars();
-    if let Some(ch) = chars.next() {
-        if chars.all(|c| c == ch) {
-            let (open, close) = match_brackets::get_pair(ch);
-            let len = delimiter.chars().count();
-            return (
-                open.to_string().repeat(len).into(),
-                close.to_string().repeat(len).into(),
+            ranges.push(
+                Range::new(offs + range.from(), offs + range.to() + surround_len)
+                    .with_direction(range.direction()),
             );
+
+            offs += surround_len;
         }
-    }
-    (delimiter.as_str().into(), delimiter.into())
+
+        let transaction = Transaction::change(doc.text(), changes.into_iter())
+            .with_selection(Selection::new(ranges, selection.primary_index()));
+        doc.apply(&transaction, view.id);
+        exit_select_mode(cx);
+    });
+
+    cx.editor.autoinfo = Some(Info::new(
+        "Surround selections with",
+        &SURROUND_HELP_TEXT[1..],
+    ));
 }
 
 fn surround_replace(cx: &mut Context) {
@@ -8970,8 +8953,14 @@ mod tests {
         std::fs::write(&tracked, "needle\n").unwrap();
 
         let files = scoped_files(root, &active, None);
-        assert!(files.contains(&active), "current file is searched: {files:?}");
-        assert!(files.contains(&tracked), "tracked file is searched: {files:?}");
+        assert!(
+            files.contains(&active),
+            "current file is searched: {files:?}"
+        );
+        assert!(
+            files.contains(&tracked),
+            "tracked file is searched: {files:?}"
+        );
         assert!(
             !files.contains(&sibling),
             "ignored sibling must not be walked: {files:?}"

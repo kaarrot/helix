@@ -248,7 +248,7 @@ Please refer to the relevant sections for detailed explanations about [surround]
 | Key                   | Description                                                | Command                            |
 | --------------------- | ---------------------------------------------------------- | ---------------------------------- |
 | `m`                   | Goto matching bracket (**TS**)                             | `match_brackets`                   |
-| `s` `<delimiter><ret>` | Surround current selection with a delimiter                | `surround_add`                     |
+| `s` `<char>`           | Surround current selection with `<char>`                   | `surround_add`                     |
 | `S` `<chars><esc>`     | Surround current selection live with mirrored delimiters   | `surround_add_live`                |
 | `r` `<from><to>`       | Replace surround character `<from>` with `<to>`             | `surround_replace`                 |
 | `d` `<char>`           | Delete surround character `<char>`                         | `surround_delete`                  |

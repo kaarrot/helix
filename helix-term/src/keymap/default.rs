@@ -112,6 +112,7 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "m" => { "Match"
             "m" => match_brackets,
             "s" => surround_add,
+            "S" => surround_add_live,
             "r" => surround_replace,
             "d" => surround_delete,
             "a" => select_textobject_around,

@@ -272,6 +272,7 @@ Please refer to the relevant sections for detailed explanations about [surround]
 | --------------------- | ---------------------------------------------------------- | ---------------------------------- |
 | `m`                   | Goto matching bracket (**TS**)                             | `match_brackets`                   |
 | `s` `<delimiter><ret>` | Surround current selection with a delimiter                | `surround_add`                     |
+| `S` `<chars><esc>`     | Surround current selection live with mirrored delimiters   | `surround_add_live`                |
 | `r` `<from><to>`       | Replace surround character `<from>` with `<to>`             | `surround_replace`                 |
 | `d` `<char>`           | Delete surround character `<char>`                         | `surround_delete`                  |
 | `a` `<object>`         | Select around textobject                                   | `select_textobject_around`          |

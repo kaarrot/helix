@@ -50,7 +50,7 @@ use helix_view::{
     expansion,
     info::Info,
     input::KeyEvent,
-    keyboard::KeyCode,
+    keyboard::{KeyCode, KeyModifiers},
     theme::Style,
     tree,
     view::View,
@@ -562,6 +562,7 @@ impl MappableCommand {
         scroll_down, "Scroll view down",
         match_brackets, "Goto matching bracket",
         surround_add, "Surround add",
+        surround_add_live, "Surround add live (mirrored)",
         surround_replace, "Surround replace",
         surround_delete, "Surround delete",
         select_textobject_around, "Select around object",
@@ -6125,6 +6126,253 @@ static SURROUND_HELP_TEXT: [(&str, &str); 6] = [
     ("[ or ]", "Square brackets"),
     (" ", "... or any character"),
 ];
+
+static SURROUND_LIVE_HELP_TEXT: [(&str, &str); 4] = [
+    ("char", "Insert mirrored/paired surround"),
+    ("Enter", "Insert line ending on both sides"),
+    ("Backspace", "Remove last surround pair"),
+    ("Esc", "Finish live surround"),
+];
+
+#[derive(Clone, Copy)]
+struct LiveSurroundSpan {
+    left_outer: usize,
+    left_inner: usize,
+    right_inner: usize,
+    right_outer: usize,
+    direction: Direction,
+}
+
+struct LiveSurroundState {
+    doc_id: DocumentId,
+    view_id: ViewId,
+    initial_mode: Mode,
+    original_selection: Selection,
+    primary_index: usize,
+    spans: SmallVec<[LiveSurroundSpan; 1]>,
+    inserted: Vec<(usize, usize)>,
+}
+
+impl LiveSurroundState {
+    fn boundary_selection(&self) -> Selection {
+        let mut ranges = SmallVec::with_capacity(self.spans.len() * 2);
+        let mut primary_index = 0;
+
+        for (idx, span) in self.spans.iter().enumerate() {
+            let left_idx = ranges.len();
+            ranges.push(Range::point(span.left_inner));
+            let right_idx = if span.right_inner != span.left_inner {
+                let i = ranges.len();
+                ranges.push(Range::point(span.right_inner));
+                i
+            } else {
+                left_idx
+            };
+
+            if idx == self.primary_index {
+                primary_index = match span.direction {
+                    Direction::Forward => right_idx,
+                    Direction::Backward => left_idx,
+                };
+            }
+        }
+
+        Selection::new(ranges, primary_index)
+    }
+
+    fn final_selection(&self) -> Selection {
+        let ranges = self
+            .spans
+            .iter()
+            .map(|span| {
+                Range::new(span.left_outer, span.right_outer).with_direction(span.direction)
+            })
+            .collect();
+        Selection::new(ranges, self.primary_index)
+    }
+
+    fn apply_insert(&mut self, doc: &mut Document, view_id: ViewId, open: &str, close: &str) {
+        let open_len = open.chars().count();
+        let close_len = close.chars().count();
+        let open_tendril: Tendril = open.into();
+        let close_tendril: Tendril = close.into();
+
+        let mut changes = Vec::with_capacity(self.spans.len() * 2);
+        let mut offs = 0;
+
+        for span in &mut self.spans {
+            changes.push((span.left_inner, span.left_inner, Some(open_tendril.clone())));
+            changes.push((
+                span.right_inner,
+                span.right_inner,
+                Some(close_tendril.clone()),
+            ));
+
+            span.left_outer += offs;
+            span.left_inner += offs + open_len;
+            span.right_inner += offs + open_len;
+            span.right_outer += offs + open_len + close_len;
+            offs += open_len + close_len;
+        }
+
+        if self.inserted.is_empty() {
+            doc.set_selection(view_id, self.original_selection.clone());
+        }
+        self.inserted.push((open_len, close_len));
+
+        let transaction = Transaction::change(doc.text(), changes.into_iter())
+            .with_selection(self.boundary_selection());
+        doc.apply(&transaction, view_id);
+    }
+
+    fn apply_backspace(&mut self, doc: &mut Document, view_id: ViewId) {
+        let Some((open_len, close_len)) = self.inserted.pop() else {
+            return;
+        };
+
+        let mut changes = Vec::with_capacity(self.spans.len() * 2);
+        let mut offs = 0;
+
+        for span in &mut self.spans {
+            changes.push((span.left_inner - open_len, span.left_inner, None));
+            changes.push((span.right_inner, span.right_inner + close_len, None));
+
+            span.left_outer -= offs;
+            span.left_inner -= offs + open_len;
+            span.right_inner -= offs + open_len;
+            span.right_outer -= offs + open_len + close_len;
+            offs += open_len + close_len;
+        }
+
+        let transaction = Transaction::change(doc.text(), changes.into_iter())
+            .with_selection(self.boundary_selection());
+        doc.apply(&transaction, view_id);
+    }
+
+    fn finish(self, cx: &mut Context) {
+        cx.editor.autoinfo = None;
+        let scrolloff = cx.editor.config().scrolloff;
+        let (view, doc) = current!(cx.editor);
+
+        let valid = doc.id() == self.doc_id
+            && view.id == self.view_id
+            && self
+                .spans
+                .last()
+                .is_none_or(|span| span.right_outer <= doc.text().len_chars());
+
+        if valid {
+            if self.inserted.is_empty() {
+                doc.set_selection(view.id, self.original_selection);
+                cx.editor.mode = self.initial_mode;
+            } else {
+                doc.set_selection(view.id, self.final_selection());
+                cx.editor.mode = Mode::Normal;
+            }
+            doc.append_changes_to_history(view);
+            view.ensure_cursor_in_view(doc, scrolloff);
+        } else {
+            cx.editor.mode = Mode::Normal;
+            doc.append_changes_to_history(view);
+        }
+    }
+}
+
+fn surround_add_live(cx: &mut Context) {
+    let initial_mode = cx.editor.mode;
+    let (view, doc) = current!(cx.editor);
+    let original_selection = doc.selection(view.id).clone();
+    let spans = original_selection
+        .iter()
+        .map(|range| LiveSurroundSpan {
+            left_outer: range.from(),
+            left_inner: range.from(),
+            right_inner: range.to(),
+            right_outer: range.to(),
+            direction: range.direction(),
+        })
+        .collect();
+    let state = LiveSurroundState {
+        doc_id: doc.id(),
+        view_id: view.id,
+        initial_mode,
+        primary_index: original_selection.primary_index(),
+        original_selection,
+        spans,
+        inserted: Vec::new(),
+    };
+
+    enter_insert_mode(cx);
+    let (view, doc) = current!(cx.editor);
+    doc.set_selection(view.id, state.boundary_selection());
+    cx.editor.autoinfo = Some(Info::new("Surround live", &SURROUND_LIVE_HELP_TEXT));
+    register_live_surround_key(cx, state);
+}
+
+fn register_live_surround_key(cx: &mut Context, mut state: LiveSurroundState) {
+    cx.on_next_key(move |cx, event| {
+        cx.editor.autoinfo = None;
+        let (view, doc) = current!(cx.editor);
+        if doc.id() != state.doc_id
+            || view.id != state.view_id
+            || state
+                .spans
+                .last()
+                .is_some_and(|span| span.right_outer > doc.text().len_chars())
+        {
+            state.finish(cx);
+            return;
+        }
+
+        match event {
+            KeyEvent {
+                code: KeyCode::Esc | KeyCode::Null,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('c'),
+                modifiers: KeyModifiers::CONTROL,
+            } => {
+                state.finish(cx);
+                return;
+            }
+            KeyEvent {
+                code: KeyCode::Backspace,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('h'),
+                modifiers: KeyModifiers::CONTROL,
+            } => {
+                state.apply_backspace(doc, view.id);
+            }
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers,
+            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                let line_ending = doc.line_ending.as_str().to_string();
+                state.apply_insert(doc, view.id, &line_ending, &line_ending);
+            }
+            KeyEvent {
+                code: KeyCode::Char(ch),
+                modifiers,
+            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                let (open, close) = match_brackets::get_pair(ch);
+                let mut open_buf = [0u8; 4];
+                let mut close_buf = [0u8; 4];
+                state.apply_insert(
+                    doc,
+                    view.id,
+                    open.encode_utf8(&mut open_buf),
+                    close.encode_utf8(&mut close_buf),
+                );
+            }
+            _ => {}
+        }
+
+        register_live_surround_key(cx, state);
+    });
+}
 
 fn surround_add(cx: &mut Context) {
     cx.editor.autoinfo = None;
